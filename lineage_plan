@@ -1,0 +1,107 @@
+# Documentation. Source locations that generate progs:
+
+## Clone call sites:
+### prog/clone.go/Clone (internal)
+Callsites at
+* pkg/fuzzer/job.go: part of mutation processes.
+* prog/mutation.go: part of mutation processes.
+* prog/hints.go: part of mutation process (MutateWithHints)
+* prog/collide.go: part of randomCollide.
+* prog/minimization.go: part of minimization process. 
+
+## Mutations:
+* prog/hints.go/MutateWithHints
+* prog/mutation.go/Mutate
+* prog/mutation.go/MutateWithOpts 
+
+## Generations:
+* prog/generation.go/Generate
+* prog/rand.go/DataMmapProg (parent-less)
+
+## Collide (called by pkg/fuzzer/job.go/randomCollide):
+* prog/collide.go/AssignRandomAsync
+* prog/collide.go/AssignRandomRerun
+* prog/collide.go/DoubleExecCollide
+* /collide.go/DupCallCollide
+
+## Minimization:
+* prog/minimization.go/Minimize
+
+## Prog API helpers:
+* prog/prog.go/RemoveCall (internal)
+
+## Parentless generation:
+* prog/encoding.go/Deserialize (used at the beginning of corpus deserializing campaign)
+* pkg/compiler/compiler.go/Compile (not involved in fuzzing loop)
+
+## Corpus retrieval:
+* pkg/corpus/prio.go/ChooseProgram
+
+## Fuzzer proccesses:
+* pkg/fuzzer/fuzzer.go/triageProgCall launches
+
+    * Mutation
+    * Minimization
+
+# Plan. Modify all of these to mantain lineage:
+
+The plan is to add a new invariant to the Prog struct of prog/prog.go:
+It always mantains a uuid, and a list of (immediate) parents's uuids.
+Also, they tell us what the last step that produced the prog was, if any.
+An empty last step means it was generated from thin air.
+
+Every time before a prog is exec'd, all of these fields are made sure 
+to be up-to-date.
+Additionaly, the corpus database mantains these fields as well.
+
+## prog/prog.go/ Prog
+Add:
+```
+uuid uint128
+parents []uint128
+lastSteps []string
+```
+
+## Mutations:
+### prog/mutation.go/Mutate & prog/mutation.go/MutateWithOpts 
+* Should generate a new random uuid and mantain the list of parents.
+* (*mutator).splice adds parents
+* Paths that go through (*randGen).resourceCentric should add parents if they're being used for a resource.
+* Last steps should include all of the mutator options that where chosen (squash, splice, insertCall, etc.)
+### prog/hints.go/MutateWithHints
+* Should generate a new random uuid and mantain the list of parents.
+* Last steps should be "hint-mutation" or similar.
+
+
+## Generations:
+### prog/generation.go/Generate
+* Should generate a new random uuid.
+* Paths that go through (*randGen).resourceCentric should add parents if they're being used for a resource.
+* Last steps should be empty
+
+## Collide
+### pkg/fuzzer/job.go/randomCollide
+* Should generate a new random uuid.
+* Parents should be the collided programs.
+* Last steps should include all of the collisions done (DoubleExec, DupCall, RandomAsync, RandomRerun) 
+
+## Minimization:
+### prog/minimization.go/Minimize
+* Should generate a new random uuid each time before exec'ing
+* Parent is always the triaged prog.
+* Last step should be "minimization" or similar
+
+## Parentless generation:
+### prog/encoding.go/Deserialize
+### prog/rand.go/DataMmapProg 
+* should generate a new random uuid.
+* Last step and parents should be empty. 
+
+## Corpus retrieval:
+### pkg/corpus/prio.go/ChooseProgram
+* should retrieve everything from the corpus's data structures.
+* corpus storing should be updated as well
+
+# Plan. Interact with lineage:
+## prog/encoding.go/Serialize
+* TBA.
