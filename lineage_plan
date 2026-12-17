@@ -29,6 +29,7 @@ Callsites at
 
 ## Prog API helpers:
 * prog/prog.go/RemoveCall (internal)
+* prog/prog.go/FilterInplace (internal)
 
 ## Parentless generation:
 * prog/encoding.go/Deserialize (used at the beginning of corpus deserializing campaign)
@@ -54,6 +55,9 @@ Every time before a prog is exec'd, all of these fields are made sure
 to be up-to-date.
 Additionaly, the corpus database mantains these fields as well.
 
+The way to generate the uuids is by taking random values over a large enough interval (i.e  [0, 2**128]).
+This is because a global count is hard to mantain accross modules and campaigns as they are stopped and relaunched.
+
 ## prog/prog.go/ Prog
 Add:
 ```
@@ -71,7 +75,9 @@ lastSteps []string
 ### prog/hints.go/MutateWithHints
 * Should generate a new random uuid and mantain the list of parents.
 * Last steps should be "hint-mutation" or similar.
-
+### pkg/fuzzer/job.go/(*faultInjectionJob).run
+* Should generate a new random uuid and mantain the list of parents.
+* Last steps should include "fault injection" or similar.
 
 ## Generations:
 ### prog/generation.go/Generate
@@ -104,4 +110,4 @@ lastSteps []string
 
 # Plan. Interact with lineage:
 ## prog/encoding.go/Serialize
-* TBA.
+* To be defined. This will be one of the consumers of the new lineage data.
