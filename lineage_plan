@@ -62,10 +62,15 @@ This is because a global count is hard to mantain accross modules and campaigns 
 ## prog/prog.go/ Prog
  add:
 ```
-uuid uuid.UUID
-parents []uuid.UUID
-lastSteps []string
+UUID uuid.UUID
+Parents []uuid.UUID
+LastSteps []LineageOp
 ```
+* The fields are exported and read directly; there are no accessor methods.
+* `LineageOp` is an enum (prog/prog.go), not free-form strings: squash, splice, insertCall,
+mutateArg, removeCall, hint, fault injection, minimization, and the four collide transformations
+(DoubleExec, DupCall, RandomAsync, RandomRerun). Its zero value is an invalid marker that is never recorded.
+* The step-by-step implementation is in `lineage_implementation_plan.md`.
 
 ## Clone
 ### prog/clone.go/Clone
