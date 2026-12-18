@@ -26,6 +26,7 @@ import (
 	"github.com/google/syzkaller/vm"
 	"github.com/google/syzkaller/vm/dispatcher"
 	"github.com/google/syzkaller/vm/vmimpl"
+	"github.com/google/uuid"
 )
 
 type Result struct {
@@ -502,6 +503,7 @@ func (ctx *reproContext) concatenateProgs(entries []*prog.LogEntry, dur time.Dur
 	}
 	p := &prog.Prog{
 		Target: entries[0].P.Target,
+		UUID:   uuid.New(),
 	}
 	for _, entry := range entries {
 		p.Calls = append(p.Calls, entry.P.Calls...)
