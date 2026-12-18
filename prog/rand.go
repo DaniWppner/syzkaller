@@ -44,6 +44,8 @@ type randGen struct {
 	genKFuzzTest          bool
 	recDepth              map[Type]int
 	genDefaultResource    bool
+	// Corpus programs that resourceCentric took resources from; consumed by the mutator.
+	resourceDonors []uuid.UUID
 }
 
 func newRand(target *Target, rs rand.Source) *randGen {
@@ -1016,7 +1018,7 @@ func (r *randGen) existingResource(s *state, res *ResourceType, dir Dir) Arg {
 
 // Finds a compatible resource with the type `t` and the calls that initialize that resource.
 func (r *randGen) resourceCentric(s *state, t *ResourceType, dir Dir) (arg Arg, calls []*Call) {
-	var p *Prog
+	var p, donor *Prog
 	var resource *ResultArg
 	for _, idx := range r.Perm(len(s.corpus)) {
 		corpusProg := s.corpus[idx]
@@ -1027,6 +1029,7 @@ func (r *randGen) resourceCentric(s *state, t *ResourceType, dir Dir) (arg Arg, 
 		argMap := make(map[*ResultArg]*ResultArg)
 		p = corpusProg.cloneWithMap(argMap)
 		resource = argMap[resources[r.Intn(len(resources))]]
+		donor = corpusProg
 		break
 	}
 
@@ -1034,6 +1037,7 @@ func (r *randGen) resourceCentric(s *state, t *ResourceType, dir Dir) (arg Arg, 
 	if resource == nil {
 		return nil, nil
 	}
+	r.resourceDonors = append(r.resourceDonors, donor.UUID)
 
 	// Set that stores the resources that appear in the same calls with the selected resource.
 	relatedRes := map[*ResultArg]bool{resource: true}
