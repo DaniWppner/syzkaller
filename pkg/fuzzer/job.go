@@ -514,6 +514,7 @@ func (job *faultInjectionJob) run(fuzzer *Fuzzer) {
 			job.call, nth)
 		newProg := job.p.Clone()
 		newProg.Calls[job.call].Props.FailNth = nth
+		newProg.DeriveLineage(job.p.UUID, prog.LineageFaultInjection)
 		result := fuzzer.execute(job.exec, &queue.Request{
 			Prog: newProg,
 			Stat: fuzzer.statExecFaultInject,

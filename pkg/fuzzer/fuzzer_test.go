@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,9 @@ import (
 	"github.com/google/syzkaller/pkg/testutil"
 	"github.com/google/syzkaller/prog"
 	"github.com/google/syzkaller/sys/targets"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFuzz(t *testing.T) {
@@ -138,6 +141,33 @@ func emulateExec(req *queue.Request) (*queue.Result, string, error) {
 	return &queue.Result{Info: &info}, "", nil
 }
 
+// emulateExecWithComps is emulateExec that also reports comparisons for every const argument
+// and reports successful fault injection for small nth.
+func emulateExecWithComps(req *queue.Request) (*queue.Result, error) {
+	res, _, err := emulateExec(req)
+	if err != nil {
+		return nil, err
+	}
+	for i, call := range req.Prog.Calls {
+		info := res.Info.Calls[i]
+		if req.ExecOpts.ExecFlags&flatrpc.ExecFlagCollectComps != 0 {
+			argIdx := uint64(0)
+			prog.ForeachArg(call, func(arg prog.Arg, _ *prog.ArgCtx) {
+				argIdx++
+				if a, ok := arg.(*prog.ConstArg); ok {
+					// The PC must be stable across executions, and distinct enough to pass the hints limiter.
+					pc := uint64(call.Meta.ID)<<48 | argIdx<<32 | a.Val&0xffffffff
+					info.Comps = append(info.Comps, &flatrpc.ComparisonRawT{Pc: pc, Op1: a.Val, Op2: a.Val ^ 0xff})
+				}
+			})
+		}
+		if nth := call.Props.FailNth; nth > 0 && nth <= 3 {
+			info.Flags |= flatrpc.CallFlagFaultInjected
+		}
+	}
+	return res, nil
+}
+
 type testFuzzer struct {
 	t               testing.TB
 	target          *prog.Target
@@ -248,5 +278,112 @@ func checkGoroutineLeaks() {
 	}
 	if err != "" {
 		panic(err)
+	}
+}
+
+func TestFuzzLineage(t *testing.T) {
+	target, err := prog.GetTarget(targets.TestOS, targets.TestArch64Fuzz)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// With a few syscalls coverage saturates quickly, so the triage queue does not starve
+	// the smash queue, and hints and fault injection jobs make progress.
+	calls := map[*prog.Syscall]bool{}
+	for _, c := range target.Syscalls {
+		if strings.HasPrefix(c.Name, "mutate") {
+			calls[c] = true
+		}
+	}
+	rnd := rand.New(testutil.RandSource(t))
+	fuzzer := NewFuzzer(ctx, &Config{
+		Corpus:         corpus.NewCorpus(ctx),
+		Coverage:       true,
+		FaultInjection: true,
+		Comparisons:    true,
+		Collide:        true,
+		EnabledCalls:   calls,
+	}, rand.New(rand.NewSource(rnd.Int63())), target)
+
+	var candidates []Candidate
+	for i := range 6 {
+		data := target.Generate(rnd, 10, fuzzer.ChoiceTable()).Serialize()
+		p, err := target.Deserialize(data, prog.NonStrict)
+		require.NoError(t, err)
+		flags := ProgFlags(0)
+		if i%2 == 0 {
+			flags = ProgFromCorpus | ProgMinimized
+		}
+		candidates = append(candidates, Candidate{Prog: p, Flags: flags})
+	}
+	fuzzer.AddCandidates(candidates)
+
+	singleStepFamilies := map[prog.LineageOp]string{
+		prog.LineageHint:           "hint",
+		prog.LineageFaultInjection: "fault-injection",
+		prog.LineageMinimize:       "minimize",
+	}
+	isCollide := func(op prog.LineageOp) bool {
+		return op >= prog.LineageCollideDoubleExec && op <= prog.LineageCollideRerun
+	}
+	executed := make(map[uuid.UUID]string)
+	families := make(map[string]int)
+	for range 2000 {
+		req := fuzzer.Next()
+		// Hint and minimization candidates are modified after execution, take a snapshot before Done.
+		id := req.Prog.UUID
+		parents := slices.Clone(req.Prog.Parents)
+		steps := slices.Clone(req.Prog.LastSteps)
+		content := string(req.Prog.Serialize())
+
+		require.NotEqual(t, uuid.Nil, id)
+		if prev, ok := executed[id]; ok {
+			assert.Equal(t, prev, content, "the same UUID with different content")
+		}
+		seen := make(map[uuid.UUID]bool)
+		for _, parent := range parents {
+			assert.Contains(t, executed, parent, "the parent was not executed before")
+			assert.False(t, seen[parent], "duplicate parent %v", parent)
+			seen[parent] = true
+		}
+		for op, family := range singleStepFamilies {
+			if slices.Contains(steps, op) {
+				assert.Equal(t, []prog.LineageOp{op}, steps)
+				assert.Len(t, parents, 1)
+				families[family]++
+			}
+		}
+		if i := slices.IndexFunc(steps, isCollide); i != -1 {
+			assert.True(t, !slices.ContainsFunc(steps[i:], func(op prog.LineageOp) bool {
+				return !isCollide(op)
+			}), "collide steps are not at the end: %v", steps)
+			families["collide"]++
+		}
+		if slices.ContainsFunc(steps, func(op prog.LineageOp) bool {
+			return op >= prog.LineageSquash && op <= prog.LineageRemoveCall
+		}) {
+			families["mutation"]++
+		}
+		if len(parents) == 0 {
+			assert.True(t, !slices.ContainsFunc(steps, func(op prog.LineageOp) bool {
+				return !isCollide(op)
+			}), "no parents, but steps %v", steps)
+		}
+		executed[id] = content
+
+		res, err := emulateExecWithComps(req)
+		require.NoError(t, err)
+		req.Done(res)
+	}
+	cancel()
+
+	for _, p := range fuzzer.Config.Corpus.Programs() {
+		content, ok := executed[p.UUID]
+		if assert.True(t, ok, "corpus program was not executed") {
+			assert.Equal(t, content, string(p.Serialize()))
+		}
+	}
+	t.Logf("executed %v programs, lineage families: %v", len(executed), families)
+	for _, family := range []string{"mutation", "collide", "hint", "fault-injection", "minimize"} {
+		assert.NotZero(t, families[family], "no %v steps", family)
 	}
 }
