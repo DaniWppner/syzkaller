@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/google/syzkaller/pkg/hash"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // nolint:gocyclo
@@ -470,4 +473,84 @@ func TestMinimizeCallIndex(t *testing.T) {
 			t.Fatalf("bad call index after minimization")
 		}
 	}
+}
+
+func TestMinimizeRandomLineage(t *testing.T) {
+	target, rs, iters := initTest(t)
+	iters /= 10 // Long test.
+	ct := target.DefaultChoiceTable()
+	r := rand.New(rs)
+	type candidate struct {
+		content  string
+		accepted bool
+	}
+	for range iters {
+		for _, mode := range []MinimizeMode{MinimizeCorpus, MinimizeCrash, MinimizeCrashSnapshot} {
+			p := target.Generate(rs, 5, ct)
+			inputUUID := p.UUID
+			candidates := make(map[uuid.UUID]candidate)
+			minP, _ := Minimize(p, len(p.Calls)-1, mode, func(p1 *Prog, callIndex int) bool {
+				assert.Equal(t, []uuid.UUID{inputUUID}, p1.Parents)
+				assert.Equal(t, []LineageOp{LineageMinimize}, p1.LastSteps)
+				content := string(p1.Serialize())
+				if prev, ok := candidates[p1.UUID]; ok {
+					assert.Equal(t, prev.content, content, "the same UUID with different content")
+				}
+				accepted := r.Intn(2) == 0
+				candidates[p1.UUID] = candidate{content, accepted}
+				return accepted
+			})
+			anyAccepted := false
+			for _, c := range candidates {
+				anyAccepted = anyAccepted || c.accepted
+			}
+			if !anyAccepted {
+				assert.Equal(t, inputUUID, minP.UUID)
+			} else {
+				c, ok := candidates[minP.UUID]
+				require.True(t, ok, "the result UUID was not executed")
+				assert.True(t, c.accepted)
+				assert.Equal(t, c.content, string(minP.Serialize()))
+			}
+			assert.Equal(t, inputUUID, p.UUID)
+			assert.Empty(t, p.Parents)
+			assert.Empty(t, p.LastSteps)
+		}
+	}
+}
+
+func TestMinimizeBufferRevertLineage(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	p, err := target.Deserialize([]byte(`test$blob0(&(0x7f0000000000)="0102030405060708")`), Strict)
+	require.NoError(t, err)
+	// The buffer is shrunk to 0 (rejected), 4 (accepted), 2 and 3 (rejected and reverted in place).
+	var acceptedUUID uuid.UUID
+	minP, _ := Minimize(p, 0, MinimizeCorpus, func(p1 *Prog, callIndex int) bool {
+		ptr := p1.Calls[0].Args[0].(*PointerArg)
+		if ptr.Res == nil || ptr.Res.Size() != 4 {
+			return false
+		}
+		require.Equal(t, uuid.Nil, acceptedUUID, "accepted twice")
+		acceptedUUID = p1.UUID
+		return true
+	})
+	require.NotEqual(t, uuid.Nil, acceptedUUID)
+	assert.Equal(t, "test$blob0(&(0x7f0000000000)=\"01020304\")\n", string(minP.Serialize()))
+	assert.Equal(t, acceptedUUID, minP.UUID)
+}
+
+func TestMinimizeDedupLineage(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	input := "mutate3(&(0x7f0000000000)=[0x1, 0x1, 0x1, 0x1], 0x4)\n"
+	p, err := target.Deserialize([]byte(input), Strict)
+	require.NoError(t, err)
+	seen := make(map[string]bool)
+	minP, _ := Minimize(p, 0, MinimizeCorpus, func(p1 *Prog, callIndex int) bool {
+		content := string(p1.Serialize())
+		assert.False(t, seen[content], "the same candidate was executed twice:\n%s", content)
+		seen[content] = true
+		return false
+	})
+	assert.Equal(t, input, string(minP.Serialize()))
+	assert.Equal(t, p.UUID, minP.UUID)
 }
