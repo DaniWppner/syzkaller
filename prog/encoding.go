@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/syzkaller/pkg/image"
+	"github.com/google/uuid"
 )
 
 // String generates a very compact program description (mostly for debug output).
@@ -306,6 +307,7 @@ func (target *Target) Deserialize(data []byte, mode DeserializeMode) (*Prog, err
 			return nil, err
 		}
 	}
+	prog.UUID = uuid.New()
 	return prog, nil
 }
 

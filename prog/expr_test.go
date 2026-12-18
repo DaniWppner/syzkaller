@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -210,6 +211,7 @@ func genConditionalFieldProg(target *Target, ct *ChoiceTable, r *randGen) *Prog 
 	return &Prog{
 		Target: target,
 		Calls:  calls,
+		UUID:   uuid.New(),
 	}
 }
 

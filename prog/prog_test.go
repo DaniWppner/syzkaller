@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/google/syzkaller/pkg/testutil"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // maxArgCutoff is the threshold of arguments above which we skip the program in tests
@@ -512,4 +515,92 @@ func TestPtrRecursion(t *testing.T) {
 	for range 100 {
 		target.Generate(rs, 1, ct)
 	}
+}
+
+func TestDeserializeLineage(t *testing.T) {
+	target, _, _ := initTest(t)
+	for _, mode := range []DeserializeMode{Strict, NonStrict, StrictUnsafe} {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			data := []byte("getpid()\n")
+			p1, err := target.Deserialize(data, mode)
+			require.NoError(t, err)
+			p2, err := target.Deserialize(data, mode)
+			require.NoError(t, err)
+			for _, p := range []*Prog{p1, p2} {
+				assert.NotEqual(t, uuid.Nil, p.UUID)
+				assert.Empty(t, p.Parents)
+				assert.Empty(t, p.LastSteps)
+			}
+			assert.NotEqual(t, p1.UUID, p2.UUID)
+		})
+	}
+}
+
+func TestGenerateLineage(t *testing.T) {
+	target, rs, _ := initTest(t)
+	ct := target.DefaultChoiceTable()
+	tests := []struct {
+		name string
+		gen  func() *Prog
+	}{
+		{"Generate", func() *Prog { return target.Generate(rs, 10, ct) }},
+		{"GenerateAllSyzProg", func() *Prog { return target.GenerateAllSyzProg(rs, ct) }},
+		{"GenSampleProg", func() *Prog { return target.GenSampleProg(target.SyscallMap["openat"], rs, ct) }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			seen := make(map[uuid.UUID]bool)
+			for range 3 {
+				p := test.gen()
+				assert.NotEqual(t, uuid.Nil, p.UUID)
+				assert.Empty(t, p.Parents)
+				assert.Empty(t, p.LastSteps)
+				assert.False(t, seen[p.UUID], "duplicate UUID")
+				seen[p.UUID] = true
+			}
+		})
+	}
+}
+
+func TestDeriveLineage(t *testing.T) {
+	parent := uuid.New()
+	steps := []LineageOp{LineageMutateArg, LineageInsertCall}
+	p := &Prog{}
+	p.DeriveLineage(parent, steps...)
+	first := p.UUID
+	assert.NotEqual(t, uuid.Nil, first)
+	assert.Equal(t, []uuid.UUID{parent}, p.Parents)
+	assert.Equal(t, steps, p.LastSteps)
+	steps[0] = LineageSplice
+	assert.Equal(t, LineageMutateArg, p.LastSteps[0], "LastSteps aliases the argument")
+
+	p.DeriveLineage(parent)
+	assert.NotEqual(t, first, p.UUID)
+	assert.Equal(t, []uuid.UUID{parent}, p.Parents)
+	assert.Empty(t, p.LastSteps)
+
+	assert.Panics(t, func() { p.DeriveLineage(uuid.Nil) })
+}
+
+func TestDonorLineage(t *testing.T) {
+	parent, donor := uuid.New(), uuid.New()
+	tests := []struct {
+		name    string
+		parents []uuid.UUID
+		donor   uuid.UUID
+		result  []uuid.UUID
+	}{
+		{"new", []uuid.UUID{parent}, donor, []uuid.UUID{parent, donor}},
+		{"first-parent", []uuid.UUID{parent}, parent, []uuid.UUID{parent}},
+		{"existing-donor", []uuid.UUID{parent, donor}, donor, []uuid.UUID{parent, donor}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p := &Prog{Parents: test.parents}
+			p.addLineageDonor(test.donor)
+			assert.Equal(t, test.result, p.Parents)
+		})
+	}
+	p := &Prog{Parents: []uuid.UUID{parent}}
+	assert.Panics(t, func() { p.addLineageDonor(uuid.Nil) })
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/syzkaller/pkg/testutil"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -572,3 +573,32 @@ func BenchmarkStoreLoadInt(b *testing.B) {
 }
 
 var sink any
+
+func TestCloneLineage(t *testing.T) {
+	target, rs, _ := initTest(t)
+	p := target.Generate(rs, 5, target.DefaultChoiceTable())
+	parent, donor := uuid.New(), uuid.New()
+	p.Parents = make([]uuid.UUID, 1, 8)
+	p.Parents[0] = parent
+	p.LastSteps = make([]LineageOp, 1, 8)
+	p.LastSteps[0] = LineageMutateArg
+	origUUID := p.UUID
+
+	p1 := p.Clone()
+	assert.Equal(t, p.UUID, p1.UUID)
+	assert.Equal(t, p.Parents, p1.Parents)
+	assert.Equal(t, p.LastSteps, p1.LastSteps)
+
+	p1.LastSteps = append(p1.LastSteps, LineageCollideAsync)
+	p1.addLineageDonor(donor)
+	assert.Equal(t, []LineageOp{LineageMutateArg}, p.LastSteps)
+	assert.Equal(t, []uuid.UUID{parent}, p.Parents)
+	// An append to a shared backing array would be visible past the original's length.
+	assert.Equal(t, []LineageOp{LineageMutateArg, LineageInvalid}, p.LastSteps[:2])
+	assert.Equal(t, []uuid.UUID{parent, uuid.Nil}, p.Parents[:2])
+
+	p1.DeriveLineage(p1.UUID, LineageSplice)
+	assert.Equal(t, origUUID, p.UUID)
+	assert.Equal(t, []uuid.UUID{parent}, p.Parents)
+	assert.Equal(t, []LineageOp{LineageMutateArg}, p.LastSteps)
+}

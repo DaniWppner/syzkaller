@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/syzkaller/pkg/ifuzz"
 	"github.com/google/syzkaller/pkg/image"
+	"github.com/google/uuid"
 )
 
 const (
@@ -673,6 +674,7 @@ func (r *randGen) generateParticularCallUnsafe(s *state, meta *Syscall) (calls [
 func (target *Target) GenerateAllSyzProg(rs rand.Source, ct *ChoiceTable) *Prog {
 	p := &Prog{
 		Target: target,
+		UUID:   uuid.New(),
 	}
 	r := newRand(target, rs)
 	s := newState(target, ct, nil)
@@ -713,6 +715,7 @@ func (target *Target) GenSampleProg(meta *Syscall, rs rand.Source, ct *ChoiceTab
 	s := newState(target, ct, nil)
 	p := &Prog{
 		Target: target,
+		UUID:   uuid.New(),
 	}
 	for _, c := range r.generateParticularCallUnsafe(s, meta) {
 		s.analyze(c)
