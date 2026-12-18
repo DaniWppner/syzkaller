@@ -14,6 +14,13 @@
 
 #if SYZ_EXECUTOR || __NR_syz_kvm_setup_cpu || __NR_syz_kvm_add_vcpu || __NR_syz_kvm_setup_syzos_vm
 #include "common_kvm_arm64_syzos.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern char guest_start[];
+#ifdef __cplusplus
+}
+#endif
 #endif
 
 #if SYZ_EXECUTOR || __NR_syz_kvm_setup_cpu || __NR_syz_kvm_add_vcpu
@@ -22,51 +29,11 @@
 #define KVM_ARM64_REGS_X1 0x6030000000100002UL
 #define KVM_ARM64_REGS_PC 0x6030000000100040UL
 #define KVM_ARM64_REGS_SP_EL1 0x6030000000100044UL
+#define KVM_ARM64_REGS_SP_EL2 0x603000000013f208UL
 #define KVM_ARM64_REGS_TPIDR_EL1 0x603000000013c684
-
-struct kvm_text {
-	uintptr_t typ;
-	const void* text;
-	uintptr_t size;
-};
-
-struct kvm_opt {
-	uint64 typ;
-	uint64 val;
-};
 #endif
 
 #if SYZ_EXECUTOR || __NR_syz_kvm_setup_cpu || __NR_syz_kvm_setup_syzos_vm
-struct addr_size {
-	void* addr;
-	size_t size;
-};
-
-static struct addr_size alloc_guest_mem(struct addr_size* free, size_t size)
-{
-	struct addr_size ret = {.addr = NULL, .size = 0};
-
-	if (free->size < size)
-		return ret;
-	ret.addr = free->addr;
-	ret.size = size;
-	free->addr = (void*)((char*)free->addr + size);
-	free->size -= size;
-	return ret;
-}
-
-// Call KVM_SET_USER_MEMORY_REGION for the given pages.
-static void vm_set_user_memory_region(int vmfd, uint32 slot, uint32 flags, uint64 guest_phys_addr, uint64 memory_size, uint64 userspace_addr)
-{
-	struct kvm_userspace_memory_region memreg;
-	memreg.slot = slot;
-	memreg.flags = flags;
-	memreg.guest_phys_addr = guest_phys_addr;
-	memreg.memory_size = memory_size;
-	memreg.userspace_addr = userspace_addr;
-	ioctl(vmfd, KVM_SET_USER_MEMORY_REGION, &memreg);
-}
-
 #define ADRP_OPCODE 0x90000000
 #define ADRP_OPCODE_MASK 0x9f000000
 
@@ -85,57 +52,209 @@ static void validate_guest_code(void* mem, size_t size)
 	}
 }
 
-static void install_syzos_code(void* host_mem, size_t mem_size)
+#define ARM64_PT_GPA(page_idx) (ARM64_ADDR_PT_BASE + (uint64)(page_idx) * KVM_PAGE_SIZE)
+#define ARM64_L1_IDX(va) (((uint64)(va) >> 30) & 0x1ff)
+#define ARM64_L2_IDX(va) (((uint64)(va) >> 21) & 0x1ff)
+#define ARM64_L3_IDX(va) (((uint64)(va) >> 12) & 0x1ff)
+
+static void arm64_map_l3_range(uint64* l3, uint64 start, uint64 size, uint64 attrs)
 {
-	size_t size = (char*)&__stop_guest - (char*)&__start_guest;
-	if (size > mem_size)
-		fail("SYZOS size exceeds guest memory");
-	memcpy(host_mem, &__start_guest, size);
-	validate_guest_code(host_mem, size);
+	for (uint64 off = 0; off + KVM_PAGE_SIZE <= size; off += KVM_PAGE_SIZE) {
+		uint64 pa = start + off;
+		l3[ARM64_L3_IDX(pa)] = pa | attrs;
+	}
 }
 
-static void setup_vm(int vmfd, void* host_mem, void** text_slot)
+// Build an identity-mapped 4KB-granule 39-bit Stage-1 table across the 10 preallocated PT pages:
+// - page 0: L1 (entries 0 for [0..1GiB), 3 for [3..4GiB))
+// - pages 1..2: L2 for [0..1GiB) and [3..4GiB)
+// - pages 3..4: L3 low RAM (up to 4 MiB total across two 2 MiB blocks)
+// - page 5: L3 GICv3 MMIO (GICD, GITS, GICR; Device-nGnRnE XN)
+// - page 6: L3 GICv3 ITS tables (Normal WBWA XN)
+// - page 7: L3 unmapped uexit IPA (Device-nGnRnE XN) + dirty-log pages (Normal WBWA XN)
+// - page 8: L3 guest code/executor ROX + dynamic @mrs/@msr scratch code RWX
+// - page 9: L3 page tables + per-vCPU EL1/EL2 stacks (Normal WBWA XN)
+static void setup_arm64_stage1_pt(void* pt_mem, size_t low_ram_size, size_t its_size)
+{
+	uint64* l1 = (uint64*)((uint8*)pt_mem + 0 * KVM_PAGE_SIZE);
+	uint64* l2_0 = (uint64*)((uint8*)pt_mem + 1 * KVM_PAGE_SIZE);
+	uint64* l2_3 = (uint64*)((uint8*)pt_mem + 2 * KVM_PAGE_SIZE);
+	uint64* l3_low0 = (uint64*)((uint8*)pt_mem + 3 * KVM_PAGE_SIZE);
+	uint64* l3_low1 = (uint64*)((uint8*)pt_mem + 4 * KVM_PAGE_SIZE);
+	uint64* l3_gic = (uint64*)((uint8*)pt_mem + 5 * KVM_PAGE_SIZE);
+	uint64* l3_its = (uint64*)((uint8*)pt_mem + 6 * KVM_PAGE_SIZE);
+	uint64* l3_exit = (uint64*)((uint8*)pt_mem + 7 * KVM_PAGE_SIZE);
+	uint64* l3_code = (uint64*)((uint8*)pt_mem + 8 * KVM_PAGE_SIZE);
+	uint64* l3_high = (uint64*)((uint8*)pt_mem + 9 * KVM_PAGE_SIZE);
+
+	// Use AP[2:1] = 0b00 (RW) or 0b10 (RO) with PXN=0/UXN=0 on executable pages so mappings
+	// work uniformly across EL1&0, EL2 (VHE E2H=1), and EL2 (E2H=0).
+	const uint64 dev_rw_xn = ARM64_PTE_TYPE_PAGE | ARM64_PTE_ATTRINDX(ARM64_MAIR_IDX_DEVICE) |
+				 ARM64_PTE_AF | ARM64_PTE_PXN | ARM64_PTE_UXN;
+	const uint64 norm_rw_xn = ARM64_PTE_TYPE_PAGE | ARM64_PTE_ATTRINDX(ARM64_MAIR_IDX_NORMAL) |
+				  ARM64_PTE_SHARED | ARM64_PTE_AF | ARM64_PTE_PXN | ARM64_PTE_UXN;
+	const uint64 norm_ro_x = ARM64_PTE_TYPE_PAGE | ARM64_PTE_ATTRINDX(ARM64_MAIR_IDX_NORMAL) |
+				 ARM64_PTE_SHARED | ARM64_PTE_AF | ARM64_PTE_RDONLY;
+	const uint64 norm_rw_x = ARM64_PTE_TYPE_PAGE | ARM64_PTE_ATTRINDX(ARM64_MAIR_IDX_NORMAL) |
+				 ARM64_PTE_SHARED | ARM64_PTE_AF;
+
+	l1[ARM64_L1_IDX(0x00000000ULL)] = ARM64_PT_GPA(1) | ARM64_PTE_TYPE_TABLE;
+	l1[ARM64_L1_IDX(0xc0000000ULL)] = ARM64_PT_GPA(2) | ARM64_PTE_TYPE_TABLE;
+
+	l2_0[ARM64_L2_IDX(0x00000000ULL)] = ARM64_PT_GPA(3) | ARM64_PTE_TYPE_TABLE;
+	l2_0[ARM64_L2_IDX(0x00200000ULL)] = ARM64_PT_GPA(4) | ARM64_PTE_TYPE_TABLE;
+	l2_0[ARM64_L2_IDX(ARM64_ADDR_GICD_BASE)] = ARM64_PT_GPA(5) | ARM64_PTE_TYPE_TABLE;
+
+	l2_3[ARM64_L2_IDX(ARM64_ADDR_ITS_TABLES)] = ARM64_PT_GPA(6) | ARM64_PTE_TYPE_TABLE;
+	l2_3[ARM64_L2_IDX(ARM64_ADDR_EXIT)] = ARM64_PT_GPA(7) | ARM64_PTE_TYPE_TABLE;
+	l2_3[ARM64_L2_IDX(ARM64_ADDR_USER_CODE)] = ARM64_PT_GPA(8) | ARM64_PTE_TYPE_TABLE;
+	l2_3[ARM64_L2_IDX(ARM64_ADDR_PT_BASE)] = ARM64_PT_GPA(9) | ARM64_PTE_TYPE_TABLE;
+
+	const size_t pmd_size = 0x200000;
+	size_t low0 = low_ram_size < pmd_size ? low_ram_size : pmd_size;
+	arm64_map_l3_range(l3_low0, 0x00000000ULL, low0, norm_rw_xn);
+	if (low_ram_size > pmd_size) {
+		size_t low1 = low_ram_size - pmd_size;
+		if (low1 > pmd_size)
+			low1 = pmd_size;
+		arm64_map_l3_range(l3_low1, pmd_size, low1, norm_rw_xn);
+	}
+
+	arm64_map_l3_range(l3_gic, ARM64_ADDR_GICD_BASE, SZ_64K, dev_rw_xn);
+	arm64_map_l3_range(l3_gic, ARM64_ADDR_GITS_BASE, 2 * SZ_64K, dev_rw_xn);
+	arm64_map_l3_range(l3_gic, ARM64_ADDR_GICR_BASE, KVM_MAX_VCPU * 2 * SZ_64K, dev_rw_xn);
+
+	arm64_map_l3_range(l3_its, ARM64_ADDR_ITS_TABLES, its_size, norm_rw_xn);
+
+	// Map ARM64_ADDR_EXIT as Device-nGnRnE so guest_uexit() translates through Stage-1
+	// and hits KVM's unmapped GPA MMIO exit instead of taking a Stage-1 translation fault.
+	arm64_map_l3_range(l3_exit, ARM64_ADDR_EXIT, KVM_PAGE_SIZE, dev_rw_xn);
+	arm64_map_l3_range(l3_exit, ARM64_ADDR_DIRTY_PAGES, 2 * KVM_PAGE_SIZE, norm_rw_xn);
+
+	arm64_map_l3_range(l3_code, ARM64_ADDR_USER_CODE, KVM_MAX_VCPU * KVM_PAGE_SIZE, norm_ro_x);
+	arm64_map_l3_range(l3_code, SYZOS_ADDR_EXECUTOR_CODE, 4 * KVM_PAGE_SIZE, norm_ro_x);
+	arm64_map_l3_range(l3_code, ARM64_ADDR_SCRATCH_CODE, KVM_PAGE_SIZE, norm_rw_x);
+
+	arm64_map_l3_range(l3_high, ARM64_ADDR_PT_BASE, ARM64_PT_PAGES * KVM_PAGE_SIZE, norm_rw_xn);
+	arm64_map_l3_range(l3_high, ARM64_ADDR_EL1_STACK_BOTTOM, KVM_MAX_VCPU * KVM_PAGE_SIZE, norm_rw_xn);
+	arm64_map_l3_range(l3_high, ARM64_ADDR_EL2_STACK_BOTTOM, KVM_MAX_VCPU * KVM_PAGE_SIZE, norm_rw_xn);
+}
+
+static int setup_vm(int vmfd, void* host_mem, size_t mem_size, void** text_slot)
 {
 	// Guest physical memory layout (must be in sync with executor/kvm.h):
 	// 0x00000000 - unused pages
 	// 0x08000000 - GICv3 distributor region (MMIO, no memory allocated)
+	// 0x08080000 - GICv3 ITS region (MMIO, no memory allocated)
 	// 0x080a0000 - GICv3 redistributor region (MMIO, no memory allocated)
-	// 0xdddd0000 - unmapped region to trigger a page faults for uexits etc. (1 page)
+	// 0xc0000000 - GICv3 ITS tables (1.5 MiB)
+	// 0xdddd0000 - unmapped IPA region for uexit MMIO exits (1 page, Stage-1 Device-nGnRnE)
 	// 0xdddd1000 - writable region with KVM_MEM_LOG_DIRTY_PAGES to fuzz dirty ring (2 pages)
 	// 0xeeee0000 - user code (4 pages)
 	// 0xeeee8000 - executor guest code (4 pages)
 	// 0xeeef0000 - scratch memory for code generated at runtime (1 page)
-	// 0xffff1000 - EL1 stack (1 page)
-	struct addr_size allocator = {.addr = host_mem, .size = KVM_GUEST_MEM_SIZE};
+	// 0xfff00000 - Stage-1 page tables (10 pages)
+	// 0xffff1000 - EL1 stacks, one page per vCPU (4 pages)
+	// 0xffff8000 - EL2 stacks, one page per vCPU (4 pages)
+	if (!host_mem) {
+		errno = EINVAL;
+		return -1;
+	}
+	// Clear host-supplied memory so stale usermem contents (stacks, scratch, ITS tables, tail pages)
+	// do not leak across calls or restarts.
+	memset(host_mem, 0, mem_size);
+	struct addr_size allocator = {.addr = host_mem, .size = mem_size};
 	int slot = 0; // Slot numbers do not matter, they just have to be different.
 
 	struct addr_size host_text = alloc_guest_mem(&allocator, 4 * KVM_PAGE_SIZE);
-	install_syzos_code(host_text.addr, host_text.size);
-	vm_set_user_memory_region(vmfd, slot++, KVM_MEM_READONLY, SYZOS_ADDR_EXECUTOR_CODE, host_text.size, (uintptr_t)host_text.addr);
+	if (!host_text.addr) {
+		errno = ENOMEM;
+		return -1;
+	}
+	size_t syzos_size = install_syzos_code(host_text.addr, host_text.size);
+	validate_guest_code(host_text.addr, syzos_size);
+	if (vm_set_user_memory_region(vmfd, slot++, KVM_MEM_READONLY, SYZOS_ADDR_EXECUTOR_CODE,
+				      host_text.size, (uintptr_t)host_text.addr))
+		return -1;
 
 	struct addr_size next = alloc_guest_mem(&allocator, 2 * KVM_PAGE_SIZE);
-	vm_set_user_memory_region(vmfd, slot++, KVM_MEM_LOG_DIRTY_PAGES, ARM64_ADDR_DIRTY_PAGES, next.size, (uintptr_t)next.addr);
+	if (!next.addr) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (vm_set_user_memory_region(vmfd, slot++, KVM_MEM_LOG_DIRTY_PAGES, ARM64_ADDR_DIRTY_PAGES,
+				      next.size, (uintptr_t)next.addr))
+		return -1;
 
 	next = alloc_guest_mem(&allocator, KVM_MAX_VCPU * KVM_PAGE_SIZE);
-	vm_set_user_memory_region(vmfd, slot++, KVM_MEM_READONLY, ARM64_ADDR_USER_CODE, next.size, (uintptr_t)next.addr);
+	if (!next.addr) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (vm_set_user_memory_region(vmfd, slot++, KVM_MEM_READONLY, ARM64_ADDR_USER_CODE,
+				      next.size, (uintptr_t)next.addr))
+		return -1;
 	if (text_slot)
 		*text_slot = next.addr;
 
-	next = alloc_guest_mem(&allocator, KVM_PAGE_SIZE);
-	vm_set_user_memory_region(vmfd, slot++, 0, ARM64_ADDR_EL1_STACK_BOTTOM, next.size, (uintptr_t)next.addr);
+	next = alloc_guest_mem(&allocator, KVM_MAX_VCPU * KVM_PAGE_SIZE);
+	if (!next.addr) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (vm_set_user_memory_region(vmfd, slot++, 0, ARM64_ADDR_EL1_STACK_BOTTOM,
+				      next.size, (uintptr_t)next.addr))
+		return -1;
+
+	next = alloc_guest_mem(&allocator, KVM_MAX_VCPU * KVM_PAGE_SIZE);
+	if (!next.addr) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (vm_set_user_memory_region(vmfd, slot++, 0, ARM64_ADDR_EL2_STACK_BOTTOM,
+				      next.size, (uintptr_t)next.addr))
+		return -1;
 
 	next = alloc_guest_mem(&allocator, KVM_PAGE_SIZE);
-	vm_set_user_memory_region(vmfd, slot++, 0, ARM64_ADDR_SCRATCH_CODE, next.size, (uintptr_t)next.addr);
+	if (!next.addr) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (vm_set_user_memory_region(vmfd, slot++, 0, ARM64_ADDR_SCRATCH_CODE,
+				      next.size, (uintptr_t)next.addr))
+		return -1;
 
 	// Allocate memory for the ITS tables: 64K for the device table, collection table, command queue, property table,
 	// plus 64K * 4 CPUs for the pending tables, and 64K * 16 devices for the ITT tables.
-	int its_size = SZ_64K * (4 + 4 + 16);
+	size_t its_size = (size_t)SZ_64K * (4 + KVM_MAX_VCPU + ITS_MAX_DEVICES);
 	next = alloc_guest_mem(&allocator, its_size);
-	vm_set_user_memory_region(vmfd, slot++, 0, ARM64_ADDR_ITS_TABLES, next.size, (uintptr_t)next.addr);
+	if (!next.addr) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (vm_set_user_memory_region(vmfd, slot++, 0, ARM64_ADDR_ITS_TABLES,
+				      next.size, (uintptr_t)next.addr))
+		return -1;
+
+	next = alloc_guest_mem(&allocator, ARM64_PT_PAGES * KVM_PAGE_SIZE);
+	if (!next.addr) {
+		errno = ENOMEM;
+		return -1;
+	}
+	if (vm_set_user_memory_region(vmfd, slot++, 0, ARM64_ADDR_PT_BASE,
+				      next.size, (uintptr_t)next.addr))
+		return -1;
+	void* pt_mem = next.addr;
 
 	// Map the remaining pages at address 0.
-	next = alloc_guest_mem(&allocator, allocator.size);
-	vm_set_user_memory_region(vmfd, slot++, 0, 0, next.size, (uintptr_t)next.addr);
+	size_t low_ram_size = allocator.size;
+	if (low_ram_size > 0) {
+		next = alloc_guest_mem(&allocator, low_ram_size);
+		if (vm_set_user_memory_region(vmfd, slot++, 0, 0, next.size, (uintptr_t)next.addr))
+			return -1;
+	}
+	setup_arm64_stage1_pt(pt_mem, low_ram_size, its_size);
+	return 0;
 }
 #endif
 
@@ -150,9 +269,15 @@ static void vcpu_set_reg(int vcpu_fd, uint64 id, uint64 val)
 // Set up CPU registers.
 static void reset_cpu_regs(int cpufd, int cpu_id, size_t text_size)
 {
-	// PC points to the relative offset of guest_main() within the guest code.
-	vcpu_set_reg(cpufd, KVM_ARM64_REGS_PC, executor_fn_guest_addr(guest_main));
-	vcpu_set_reg(cpufd, KVM_ARM64_REGS_SP_EL1, ARM64_ADDR_EL1_STACK_BOTTOM + KVM_PAGE_SIZE - 128);
+	// PC points to the relative offset of guest_start() within the guest code, which enables
+	// Stage-1 MMU before branching to guest_main().
+	vcpu_set_reg(cpufd, KVM_ARM64_REGS_PC, executor_fn_guest_addr(guest_start));
+	// Every vCPU needs its own stack: a vCPU that exits to the host stays suspended in the middle
+	// of guest_main(), and another vCPU running in the meantime must not overwrite its frames.
+	vcpu_set_reg(cpufd, KVM_ARM64_REGS_SP_EL1, ARM64_ADDR_EL1_STACK(cpu_id));
+	// Initialize SP_EL2 as well in case KVM_ARM_VCPU_HAS_EL2 enters guest_main() in EL2h
+	// (otherwise KVM resets SP_EL2 to 0x1de7ec7edbadc0de). Ignore -ENOENT on EL1-only vCPUs.
+	vcpu_set_reg(cpufd, KVM_ARM64_REGS_SP_EL2, ARM64_ADDR_EL2_STACK(cpu_id));
 	// Store the CPU ID in TPIDR_EL1.
 	vcpu_set_reg(cpufd, KVM_ARM64_REGS_TPIDR_EL1, cpu_id);
 	// Pass parameters to guest_main().
@@ -193,13 +318,18 @@ static void setup_cpu_with_opts(int vmfd, int cpufd, const struct kvm_opt* opt, 
 	ioctl(vmfd, KVM_ARM_PREFERRED_TARGET, &init);
 	init.features[0] = features;
 	// Use the modified struct kvm_vcpu_init to initialize the virtual CPU.
-	ioctl(cpufd, KVM_ARM_VCPU_INIT, &init);
+	int ret = ioctl(cpufd, KVM_ARM_VCPU_INIT, &init);
+	if (ret == 0 && (features & (1U << KVM_ARM_VCPU_SVE))) {
+		// KVM requires SVE-enabled vCPUs to be finalized before KVM_RUN.
+		int feat = KVM_ARM_VCPU_SVE;
+		ioctl(cpufd, KVM_ARM_VCPU_FINALIZE, &feat);
+	}
 }
 
 #endif
 
 #if SYZ_EXECUTOR || __NR_syz_kvm_setup_cpu
-// syz_kvm_setup_cpu(fd fd_kvmvm, cpufd fd_kvmcpu, usermem vma[24], text ptr[in, array[kvm_text, 1]], ntext len[text], flags flags[kvm_setup_flags], opts ptr[in, array[kvm_setup_opt, 0:2]], nopt len[opts])
+// syz_kvm_setup_cpu(fd fd_kvmvm, cpufd fd_kvmcpu, usermem vma[1024], text ptr[in, array[kvm_text, 1]], ntext len[text], flags flags[kvm_setup_flags], opts ptr[in, array[kvm_setup_opt, 0:2]], nopt len[opts])
 static volatile long syz_kvm_setup_cpu(volatile long a0, volatile long a1, volatile long a2, volatile long a3, volatile long a4, volatile long a5, volatile long a6, volatile long a7)
 {
 	const int vmfd = a0;
@@ -215,13 +345,18 @@ static volatile long syz_kvm_setup_cpu(volatile long a0, volatile long a1, volat
 	(void)opt_count;
 
 	(void)text_count; // fuzzer can spoof count and we need just 1 text, so ignore text_count
+	if (!host_mem || !text_array_ptr) {
+		errno = EINVAL;
+		return -1;
+	}
 	int text_type = text_array_ptr[0].typ;
 	const void* text = text_array_ptr[0].text;
 	size_t text_size = text_array_ptr[0].size;
 	(void)text_type;
 
 	void* user_text_slot = NULL;
-	setup_vm(vmfd, host_mem, &user_text_slot);
+	if (setup_vm(vmfd, host_mem, KVM_GUEST_MEM_SIZE, &user_text_slot))
+		return -1;
 	setup_cpu_with_opts(vmfd, cpufd, opt_array_ptr, opt_count);
 
 	// Assume CPU is 0.
@@ -245,10 +380,15 @@ static long syz_kvm_setup_syzos_vm(volatile long a0, volatile long a1)
 	const int vmfd = a0;
 	void* host_mem = (void*)a1;
 
+	if (!host_mem) {
+		errno = EINVAL;
+		return -1;
+	}
 	void* user_text_slot = NULL;
 	struct kvm_syz_vm* ret = (struct kvm_syz_vm*)host_mem;
 	host_mem = (void*)((uint64)host_mem + KVM_PAGE_SIZE);
-	setup_vm(vmfd, host_mem, &user_text_slot);
+	if (setup_vm(vmfd, host_mem, KVM_GUEST_MEM_SIZE - KVM_PAGE_SIZE, &user_text_slot))
+		return -1;
 	ret->vmfd = vmfd;
 	ret->next_cpu_id = 0;
 	ret->user_text = user_text_slot;
@@ -261,15 +401,15 @@ static long syz_kvm_add_vcpu(volatile long a0, volatile long a1, volatile long a
 {
 	struct kvm_syz_vm* vm = (struct kvm_syz_vm*)a0;
 	struct kvm_text* utext = (struct kvm_text*)a1;
-	const void* text = utext->text;
-	size_t text_size = utext->size;
 	const struct kvm_opt* const opt_array_ptr = (struct kvm_opt*)a2;
 	uintptr_t opt_count = a3;
 
-	if (!vm) {
+	if (!vm || !utext) {
 		errno = EINVAL;
 		return -1;
 	}
+	const void* text = utext->text;
+	size_t text_size = utext->size;
 	if (vm->next_cpu_id == KVM_MAX_VCPU) {
 		errno = ENOMEM;
 		return -1;

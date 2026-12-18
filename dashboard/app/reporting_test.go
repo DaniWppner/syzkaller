@@ -100,6 +100,7 @@ func TestReportBug(t *testing.T) {
 				Link: "https://testapp.appspot.com/test1/s/subsystemA",
 			},
 		},
+		Labels: []dashapi.BugLabel{{Label: "subsystems", Value: "subsystemA"}},
 	}
 	c.expectEQ(want, rep)
 
@@ -269,6 +270,40 @@ func TestInvalidBug(t *testing.T) {
 	}
 	c.expectEQ(want, rep)
 	c.client.ReportFailedRepro(testCrashID(crash1))
+}
+
+func TestReportingLabels(t *testing.T) {
+	c := NewCtx(t)
+	defer c.Close()
+
+	// The first reporting is AccessUser, the second one is AccessPublic.
+	client := c.makeClient(clientPublic, keyPublic, true)
+	build := testBuild(1)
+	client.UploadBuild(build)
+	client.ReportCrash(testCrash(build, 1))
+
+	_, bugKey := c.loadSingleBug()
+	require.NoError(t, updateSingleBug(c.ctx, bugKey, func(bug *Bug) error {
+		labelSet := makeLabelSet(c.ctx, bug)
+		if err := bug.SetLabels(labelSet, []BugLabel{
+			{Label: PriorityLabel, Value: string(HighPrioBug)},
+		}); err != nil {
+			return err
+		}
+		return bug.SetLabels(labelSet, []BugLabel{
+			{Label: RouteLabel, Value: "route-a"},
+		})
+	}))
+	rep := c.globalClient.pollBug()
+	assert.Equal(t, []dashapi.BugLabel{
+		{Label: "prio", Value: "high"},
+		{Label: "route", Value: "route-a"},
+	}, rep.Labels)
+
+	// The public reporting only gets public labels.
+	c.globalClient.updateBug(rep.ID, dashapi.BugStatusUpstream, "")
+	rep = c.globalClient.pollBug()
+	assert.Equal(t, []dashapi.BugLabel{{Label: "prio", Value: "high"}}, rep.Labels)
 }
 
 func TestReportingQuota(t *testing.T) {
@@ -1500,5 +1535,51 @@ func TestSkipStage(t *testing.T) {
 		// If we do react, there would be an upstreaming notification.
 		c.globalClient.pollNotifs(0)
 		c.globalClient.updateBug(rep.ID, dashapi.BugStatusInvalid, "")
+	}
+}
+
+// The config and the builds may refer to the same kernel.org tree by different (git:// and https://) addresses.
+func TestKernelRepoSchemes(t *testing.T) {
+	const (
+		gitRepo   = "git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
+		httpsRepo = "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
+	)
+	tests := []struct {
+		name       string
+		configRepo string
+		buildRepo  string
+	}{
+		{name: "new-build", configRepo: gitRepo, buildRepo: httpsRepo},
+		{name: "new-config", configRepo: httpsRepo, buildRepo: gitRepo},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := NewCtx(t)
+			defer c.Close()
+
+			c.setKernelRepos("test1", []KernelRepo{{
+				URL:               test.configRepo,
+				Branch:            "master",
+				Alias:             "upstream",
+				ReportingPriority: 9,
+				CC: CCConfig{
+					Always:      []string{"always@upstream.test"},
+					Maintainers: []string{"maintainers@upstream.test"},
+				},
+			}})
+			build := testBuild(1)
+			build.KernelRepo, build.KernelBranch = test.buildRepo, "master"
+			require.NoError(t, c.client.UploadBuild(build))
+			_, err := c.client.ReportCrash(testCrash(build, 1))
+			require.NoError(t, err)
+
+			rep := c.globalClient.pollBug()
+			assert.Equal(t, test.buildRepo, rep.KernelRepo)
+			assert.Equal(t, "upstream", rep.KernelRepoAlias)
+			assert.Contains(t, rep.CC, "always@upstream.test")
+			assert.Contains(t, rep.Maintainers, "maintainers@upstream.test")
+			info := kernelRepoInfoRaw(c.transformContext(c.ctx), "test1", test.buildRepo, "master")
+			assert.Equal(t, 9, info.ReportingPriority)
+		})
 	}
 }

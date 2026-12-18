@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/syzkaller/pkg/aflow"
 	"github.com/google/syzkaller/pkg/aflow/ai"
+	"github.com/google/syzkaller/pkg/osutil"
 	"github.com/google/syzkaller/pkg/vcs"
 	"github.com/stretchr/testify/require"
 )
@@ -19,7 +20,7 @@ func TestWorkflowFindingTriageRegistered(t *testing.T) {
 }
 
 func TestPrepareFindingOverview(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := osutil.SandboxTempDir(t)
 	repoDir := filepath.Join(tmpDir, "repo", "linux")
 	repo := vcs.MakeTestRepo(t, repoDir)
 
@@ -62,8 +63,9 @@ func TestPrepareFindingOverview(t *testing.T) {
 		},
 		prepareFindingOverviewResult{
 			DiffStat: "foo.c | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
-			PatchList: "The patch series contains 1 patch and a cover letter:\n" +
-				"[0] (Cover letter) net: fix bugs\n[1] net: fix foo",
+			PatchList: `The patch series contains 1 patch and a cover letter:
+[0] (Cover letter) net: fix bugs
+[1] net: fix foo`,
 			PatchCount: 1,
 			HasCover:   true,
 		},
@@ -81,9 +83,9 @@ func TestPrepareFindingOverview(t *testing.T) {
 	// Test error with invalid KernelSrc directory.
 	aflow.TestAction(t, prepareFindingOverview, tmpDir,
 		prepareFindingOverviewArgs{
-			KernelSrc: t.TempDir(),
+			KernelSrc: osutil.SandboxTempDir(t),
 			Patches:   patches,
 		},
 		prepareFindingOverviewResult{},
-		`git show --stat failed: failed to run ["git" "show" "--stat" "--format=" "HEAD"]: exit status 128`)
+		"git show --stat failed:")
 }

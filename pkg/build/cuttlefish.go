@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/syzkaller/pkg/osutil"
+	"github.com/google/syzkaller/pkg/vcs"
 )
 
 const (
@@ -35,12 +36,20 @@ func (c cuttlefish) runBuild(kernelDir, buildConfig string) error {
 
 func (c cuttlefish) runBazel(kernelDir string) error {
 	cmd := osutil.Command("tools/bazel", "run", "--kasan", bazelTarget, "--", "--dist_dir=dist")
-	if err := osutil.Sandbox(cmd, true, false); err != nil {
-		return fmt.Errorf("failed to sandbox build command: %w", err)
-	}
 	cmd.Dir = kernelDir
+	// Cuttlefish GKI Bazel checkouts vendor dependencies offline, and JVM/Bazel does not
+	// support libcurl's socks5h:// Unix-socket proxy URL set by SandboxAllowNet anyway.
+	// Mount .git and its alternates read-only so untrusted Bazel targets cannot modify
+	// repository config, hooks, or alternates trusted by subsequent git commands.
+	opts := []osutil.SandboxOption{osutil.SandboxMountRW(kernelDir)}
+	if roDirs := vcs.GitReadOnlyDirs(kernelDir); len(roDirs) > 0 {
+		opts = append(opts, osutil.SandboxMountRO(roDirs...))
+	}
+	if err := osutil.Sandbox(cmd, opts...); err != nil {
+		return &InfraError{Title: fmt.Sprintf("failed to sandbox build command: %v", err)}
+	}
 	_, err := osutil.Run(time.Hour, cmd)
-	return err
+	return BwrapInfraError(err)
 }
 
 func (c cuttlefish) readCompiler(archivePath string) (string, error) {
@@ -90,7 +99,7 @@ func (c cuttlefish) build(params Params) (ImageDetails, error) {
 	var config string
 	var err error
 	// Clean output directory if it exists.
-	if err := osutil.RemoveAll(filepath.Join(params.KernelDir, "out")); err != nil {
+	if err := os.RemoveAll(filepath.Join(params.KernelDir, "out")); err != nil {
 		return details, fmt.Errorf("failed to clean before kernel build: %w", err)
 	}
 	// Default to build.sh if compiler is not specified.
@@ -166,8 +175,8 @@ func (c cuttlefish) build(params Params) (ImageDetails, error) {
 }
 
 func (c cuttlefish) clean(params Params) error {
-	if err := osutil.RemoveAll(filepath.Join(params.KernelDir, "out")); err != nil {
+	if err := os.RemoveAll(filepath.Join(params.KernelDir, "out")); err != nil {
 		return err
 	}
-	return osutil.RemoveAll(filepath.Join(params.KernelDir, "dist"))
+	return os.RemoveAll(filepath.Join(params.KernelDir, "dist"))
 }

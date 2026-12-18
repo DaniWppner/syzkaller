@@ -4,15 +4,181 @@
 package build
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/syzkaller/pkg/debugtracer"
 	"github.com/google/syzkaller/pkg/osutil"
+	"github.com/google/syzkaller/pkg/vcs"
 	"github.com/google/syzkaller/sys/targets"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestLinuxBuildSandbox(t *testing.T) {
+	osutil.RequireSandbox(t)
+	dir := osutil.SandboxTempDir(t)
+	secret := filepath.Join(dir, "secret")
+	require.NoError(t, os.WriteFile(secret, []byte("secret"), 0600))
+	t.Setenv("SYZ_TEST_FORBIDDEN", secret)
+
+	params := makeLinuxBuildParams(t, dir)
+	details, err := Image(params)
+	require.NoError(t, err)
+	require.Equal(t, "fake compiler", details.CompilerID)
+	require.NotEmpty(t, details.Signature)
+	require.FileExists(t, filepath.Join(params.OutputDir, "kernel"))
+	require.FileExists(t, filepath.Join(params.OutputDir, "image"))
+	require.FileExists(t, filepath.Join(params.OutputDir, "obj", "vmlinux"))
+	assert.False(t, osutil.IsSandboxOwned(t, filepath.Join(params.OutputDir, "obj", "vmlinux")))
+	require.NoError(t, Clean(params))
+
+	t.Run("env", func(t *testing.T) {
+		// The sandbox clears the environment: only params.Env must reach the build
+		// (SYZ_TEST_* variables are forwarded in tests and tell the Makefile what to expect).
+		t.Setenv("SYZ_BUILD_ENV_CHECK", "from-host")
+		t.Setenv("SYZ_TEST_EXPECT_BUILD_ENV", "from-params")
+		envParams := params
+		envParams.Env = []string{"SYZ_BUILD_ENV_CHECK=from-params"}
+		_, err := Image(envParams)
+		require.NoError(t, err)
+		require.NoError(t, Clean(envParams))
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		t.Setenv("SYZ_DISABLE_SANDBOXING", "yes")
+		params.Tracer = &debugtracer.TestTracer{T: t}
+		_, err := Image(params)
+		require.Error(t, err)
+		for _, msg := range []string{
+			"user is root, want syzkaller",
+			"able to read " + secret,
+			"able to write " + secret,
+			"able to write to " + dir,
+			"able to connect to local TCP port",
+		} {
+			assert.ErrorContains(t, err, msg)
+		}
+	})
+}
+
+// TestLinuxBuildSymlinks checks that a malicious kernel build can't trick us into
+// leaking or overwriting files that the sandboxed build itself can't access.
+func TestLinuxBuildSymlinks(t *testing.T) {
+	osutil.RequireSandbox(t)
+	// The secret also looks like compile.h, so that it could leak via the compiler ID.
+	const secret = `#define LINUX_COMPILER "secret"`
+	for _, test := range []struct {
+		symlink string // "target file": the build replaces file with a symlink after the make target
+		wantErr bool
+	}{
+		// Files that we write: symlinks must be replaced.
+		{"distclean .config", false},
+		{"oldconfig certs/signing_key.pem", false},
+		{"oldconfig scripts/gcc-plugins/randomize_layout_seed.h", false},
+		// Escaping directory symlinks on the write path must fail.
+		{"oldconfig certs", true},
+		// Files that we read: symlinks must not be followed.
+		{"oldconfig .config", true},
+		{"bzImage include/generated/compile.h", true},
+		{"bzImage arch/x86/boot/bzImage", true},
+		{"bzImage vmlinux", true},
+	} {
+		t.Run(test.symlink, func(t *testing.T) {
+			params := makeLinuxBuildParams(t, osutil.SandboxTempDir(t))
+			secretFile := filepath.Join(t.TempDir(), "secret")
+			require.NoError(t, os.WriteFile(secretFile, []byte(secret), 0600))
+			t.Setenv("SYZ_TEST_SYMLINK", test.symlink+" "+secretFile)
+			// Clean the kernel before the build similarly to bisection.
+			require.NoError(t, Clean(params))
+			details, err := Image(params)
+			require.Equal(t, test.wantErr, err != nil, "error: %v", err)
+			assert.NotContains(t, details.CompilerID, "secret")
+			data, err := os.ReadFile(secretFile)
+			require.NoError(t, err)
+			assert.Equal(t, secret, string(data))
+			// Note: ReadFile follows symlinks, so symlinks to the secret are detected as well.
+			err = filepath.WalkDir(params.OutputDir, func(path string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				data, err := os.ReadFile(path)
+				assert.NotContains(t, string(data), secret, path)
+				return err
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestLinuxBuildVmlinuxImage checks the build on the arches where vmlinux itself is the kernel image.
+func TestLinuxBuildVmlinuxImage(t *testing.T) {
+	osutil.RequireSandbox(t)
+	params := makeLinuxBuildParams(t, osutil.SandboxTempDir(t))
+	params.TargetArch = targets.MIPS64LE
+	require.Equal(t, "vmlinux", LinuxKernelImage(params.TargetArch))
+	details, err := Image(params)
+	require.NoError(t, err)
+	assert.NotEmpty(t, details.Signature)
+	vmlinux, err := os.ReadFile(filepath.Join(params.OutputDir, "obj", "vmlinux"))
+	require.NoError(t, err)
+	kernel, err := os.ReadFile(filepath.Join(params.OutputDir, "kernel"))
+	require.NoError(t, err)
+	assert.NotEmpty(t, kernel)
+	assert.True(t, bytes.Equal(vmlinux, kernel), "kernel image differs from vmlinux")
+	// The original vmlinux must be moved rather than copied to the output dir.
+	assert.NoFileExists(t, filepath.Join(params.KernelDir, "vmlinux"))
+}
+
+// makeLinuxBuildParams checks out the fake test kernel into dir and returns build params for it.
+func makeLinuxBuildParams(t *testing.T, dir string) Params {
+	remote, _ := MakeTestKernelRepo(t, filepath.Join(dir, "remote"))
+	kernelDir := filepath.Join(dir, "kernel")
+	repo, err := vcs.NewRepo(targets.Linux, "", kernelDir)
+	require.NoError(t, err)
+	_, err = repo.Poll(remote.Dir, "master")
+	require.NoError(t, err)
+	image := filepath.Join(dir, "image")
+	require.NoError(t, osutil.WriteFile(image, nil))
+	return Params{
+		TargetOS:     targets.Linux,
+		TargetArch:   targets.AMD64,
+		VMType:       "qemu",
+		KernelDir:    kernelDir,
+		OutputDir:    filepath.Join(dir, "out"),
+		UserspaceDir: image,
+		Config:       []byte("CONFIG_FOO=y\n"),
+		Tracer:       &debugtracer.TestTracer{T: t},
+	}
+}
+
+func TestCuttlefishBazelSandbox(t *testing.T) {
+	osutil.RequireSandbox(t)
+	kernelDir := osutil.SandboxTempDir(t)
+	vcs.MakeTestRepo(t, kernelDir)
+	toolsDir := filepath.Join(kernelDir, "tools")
+	require.NoError(t, osutil.MkdirAll(toolsDir))
+	bazelScript := filepath.Join(toolsDir, "bazel")
+	require.NoError(t, osutil.WriteExecFile(bazelScript, []byte(`#!/bin/sh
+set -eu
+! touch .git/escape 2>/dev/null
+! sh -c ': >> .git/config' 2>/dev/null
+touch bazel-ok
+`)))
+	require.NoError(t, osutil.SandboxChown(toolsDir, bazelScript))
+
+	require.NoError(t, cuttlefish{}.runBazel(kernelDir))
+	assert.FileExists(t, filepath.Join(kernelDir, "bazel-ok"))
+	assert.NoFileExists(t, filepath.Join(kernelDir, ".git", "escape"))
+}
 
 func TestCompilerIdentity(t *testing.T) {
 	t.Parallel()
@@ -81,6 +247,71 @@ func TestExtractRootCause(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExtractRootCauseBwrap(t *testing.T) {
+	for _, out := range []string{
+		"bwrap: setting up uid map: Permission denied\n",
+		"\nbwrap: execvp /usr/bin/make: No such file or directory\n",
+	} {
+		err := &osutil.VerboseError{Output: []byte(out), ExitCode: 1}
+		got := ExtractRootCause(err, targets.Linux, "")
+		infra, ok := errors.AsType[*InfraError](got)
+		require.True(t, ok, "expected *InfraError for %q, got %T (%v)", out, got, got)
+		assert.Equal(t, strings.TrimSpace(out), infra.Title)
+		assert.Equal(t, []byte(out), infra.Output)
+	}
+
+	// Only leading bwrap: diagnostics must trigger InfraError, not mid-log compiler lines.
+	midLog := "  CC foo.o\nfoo.c:1:2: error: bad\nbwrap: fake line\n"
+	got := ExtractRootCause(&osutil.VerboseError{Output: []byte(midLog), ExitCode: 2}, targets.Linux, "")
+	_, ok := errors.AsType[*KernelError](got)
+	assert.True(t, ok, "expected *KernelError for build log, got %T (%v)", got, got)
+}
+
+func TestSandboxInfraError(t *testing.T) {
+	osutil.RequireSandbox(t)
+
+	dir := osutil.SandboxTempDir(t)
+	badEnvParams := Params{
+		TargetOS:   targets.Linux,
+		TargetArch: targets.AMD64,
+		VMType:     "qemu",
+		KernelDir:  dir,
+		OutputDir:  t.TempDir(),
+		Config:     []byte("CONFIG_FOO=y\n"),
+		Env:        []string{"INVALID_ENV_ENTRY"},
+	}
+	_, err := Image(badEnvParams)
+	_, ok := errors.AsType[*InfraError](err)
+	assert.True(t, ok, "Image osutil.Sandbox error must be *InfraError, got %T (%v)", err, err)
+	err = Clean(badEnvParams)
+	_, ok = errors.AsType[*InfraError](err)
+	assert.True(t, ok, "Clean osutil.Sandbox error must be *InfraError, got %T (%v)", err, err)
+
+	missingMakeParams := badEnvParams
+	missingMakeParams.Env = nil
+	missingMakeParams.Make = "/nonexistent-syz-make"
+	_, err = Image(missingMakeParams)
+	_, ok = errors.AsType[*InfraError](err)
+	assert.True(t, ok, "Image bwrap execvp error must be *InfraError, got %T (%v)", err, err)
+	err = Clean(missingMakeParams)
+	_, ok = errors.AsType[*InfraError](err)
+	assert.True(t, ok, "Clean bwrap execvp error must be *InfraError, got %T (%v)", err, err)
+
+	err = cuttlefish{}.runBazel("/tmp")
+	_, ok = errors.AsType[*InfraError](err)
+	assert.True(t, ok, "cuttlefish sandbox error must be *InfraError, got %T (%v)", err, err)
+	err = cuttlefish{}.runBazel(dir)
+	_, ok = errors.AsType[*InfraError](err)
+	assert.True(t, ok, "cuttlefish bwrap execvp error must be *InfraError, got %T (%v)", err, err)
+
+	_, err = runSandboxed(time.Second, "/tmp", "true")
+	_, ok = errors.AsType[*InfraError](err)
+	assert.True(t, ok, "fuchsia sandbox error must be *InfraError, got %T (%v)", err, err)
+	_, err = runSandboxed(time.Second, dir, "/nonexistent-syz-fx")
+	_, ok = errors.AsType[*InfraError](err)
+	assert.True(t, ok, "fuchsia bwrap execvp error must be *InfraError, got %T (%v)", err, err)
 }
 
 type RootCauseTest struct {

@@ -67,6 +67,7 @@ func run(p *analysis.Pass) (any, error) {
 	pass := (*Pass)(p)
 	for _, file := range pass.Files {
 		stmts := make(map[int]bool)
+		visitedAdd := make(map[*ast.BinaryExpr]bool)
 		ast.Inspect(file, func(n ast.Node) bool {
 			if n == nil {
 				return true
@@ -75,6 +76,7 @@ func run(p *analysis.Pass) (any, error) {
 			switch n := n.(type) {
 			case *ast.BinaryExpr:
 				pass.checkStringLenCompare(n)
+				pass.checkMultilineString(n, visitedAdd)
 			case *ast.FuncDecl:
 				pass.checkFuncArgs(n)
 				pass.checkContextArgs(n)
@@ -97,6 +99,8 @@ func run(p *analysis.Pass) (any, error) {
 			case *ast.BlockStmt:
 				pass.checkWhileStyleForLoop(n)
 				pass.checkMapKeysExtractionAndSort(n)
+				pass.checkSlicesCollectAndSort(n)
+				pass.checkNewExpr(n)
 			case *ast.ForStmt:
 				pass.checkRangeOverIntegers(n)
 			}
@@ -469,8 +473,8 @@ func (pass *Pass) checkVarDecl(n *ast.GenDecl) {
 		if !ok || spec.Type == nil || len(spec.Values) == 0 || spec.Names[0].Name == "_" {
 			continue
 		}
-		pass.report(n, "Don't use both var, type and value in variable declarations\n"+
-			"Use either \"var x type\" or \"x := val\" or \"x := type(val)\"")
+		pass.report(n, `Don't use both var, type and value in variable declarations
+Use either "var x type" or "x := val" or "x := type(val)"`)
 	}
 }
 
@@ -669,9 +673,122 @@ func (pass *Pass) checkMapKeysExtractionAndSort(n *ast.BlockStmt) {
 		}
 		nextStmt := n.List[i+1]
 		if pass.isSortCall(nextStmt, sliceIdent) {
-			pass.report(rangeStmt, "Use maps.Keys and slices.Sort instead of a manual loop")
+			pass.report(rangeStmt, "Use slices.Sorted(maps.Keys(...)) instead of a manual loop")
 		}
 	}
+}
+
+// checkSlicesCollectAndSort warns about slices.Collect followed by slices.Sort or sort.Strings.
+func (pass *Pass) checkSlicesCollectAndSort(n *ast.BlockStmt) {
+	for i := range len(n.List) - 1 {
+		assign, ok := n.List[i].(*ast.AssignStmt)
+		if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+			continue
+		}
+		if !isPkgCall(assign.Rhs[0], "slices", "Collect", 1) {
+			continue
+		}
+		if pass.isSortCall(n.List[i+1], assign.Lhs[0]) {
+			pass.report(assign, "Use slices.Sorted instead of slices.Collect and slices.Sort")
+		}
+	}
+}
+
+func isPkgCall(e ast.Expr, pkg, name string, numArgs int) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != numArgs {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	ident, ok := sel.X.(*ast.Ident)
+	return ok && ident.Name == pkg
+}
+
+// checkNewExpr warns about "p := new(T); *p = expr" that can be written as "p := new(expr)".
+func (pass *Pass) checkNewExpr(n *ast.BlockStmt) {
+	for i := range len(n.List) - 1 {
+		assign1, ok := n.List[i].(*ast.AssignStmt)
+		if !ok || assign1.Tok != token.DEFINE || len(assign1.Lhs) != 1 || len(assign1.Rhs) != 1 {
+			continue
+		}
+		lhsIdent, ok := assign1.Lhs[0].(*ast.Ident)
+		if !ok || lhsIdent.Name == "_" {
+			continue
+		}
+		elemType, ok := pass.newTypeArg(assign1.Rhs[0])
+		if !ok {
+			continue
+		}
+		assign2, ok := n.List[i+1].(*ast.AssignStmt)
+		if !ok || assign2.Tok != token.ASSIGN || len(assign2.Lhs) != 1 || len(assign2.Rhs) != 1 {
+			continue
+		}
+		star, ok := assign2.Lhs[0].(*ast.StarExpr)
+		if !ok {
+			continue
+		}
+		starIdent, ok := star.X.(*ast.Ident)
+		if !ok || starIdent.Name != lhsIdent.Name {
+			continue
+		}
+		if pass.usesIdent(assign2.Rhs[0], lhsIdent) || !pass.exprMatchesType(assign2.Rhs[0], elemType) {
+			continue
+		}
+		pass.report(assign1, "Use new(expr) instead of new(T) followed by assignment")
+	}
+}
+
+func (pass *Pass) newTypeArg(e ast.Expr) (types.Type, bool) {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return nil, false
+	}
+	fnIdent, ok := call.Fun.(*ast.Ident)
+	if !ok || fnIdent.Name != "new" {
+		return nil, false
+	}
+	if _, ok := pass.TypesInfo.Uses[fnIdent].(*types.Builtin); !ok {
+		return nil, false
+	}
+	tv, ok := pass.TypesInfo.Types[call.Args[0]]
+	if !ok || !tv.IsType() {
+		return nil, false
+	}
+	return tv.Type, true
+}
+
+func (pass *Pass) usesIdent(e ast.Expr, target *ast.Ident) bool {
+	targetObj := pass.TypesInfo.Defs[target]
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			if targetObj != nil && pass.TypesInfo.Uses[id] == targetObj {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (pass *Pass) exprMatchesType(e ast.Expr, want types.Type) bool {
+	tv, ok := pass.TypesInfo.Types[e]
+	if !ok || tv.Type == nil {
+		return false
+	}
+	got := tv.Type
+	if tv.Value != nil {
+		info := &types.Info{Types: make(map[ast.Expr]types.TypeAndValue)}
+		if err := types.CheckExpr(pass.Fset, pass.Pkg, e.Pos(), e, info); err != nil {
+			return false
+		}
+		got = types.Default(info.Types[e].Type)
+	}
+	return types.Identical(got, want)
 }
 
 func (pass *Pass) isMapKeysExtraction(n *ast.RangeStmt) (*ast.Ident, bool) {
@@ -714,7 +831,7 @@ func (pass *Pass) isMapKeysExtraction(n *ast.RangeStmt) (*ast.Ident, bool) {
 	return lhsIdent, true
 }
 
-func (pass *Pass) isSortCall(n ast.Stmt, sliceIdent *ast.Ident) bool {
+func (pass *Pass) isSortCall(n ast.Stmt, sliceExpr ast.Expr) bool {
 	exprStmt, ok := n.(*ast.ExprStmt)
 	if !ok {
 		return false
@@ -723,8 +840,7 @@ func (pass *Pass) isSortCall(n ast.Stmt, sliceIdent *ast.Ident) bool {
 	if !ok || len(call.Args) != 1 {
 		return false
 	}
-	argIdent, ok := call.Args[0].(*ast.Ident)
-	if !ok || argIdent.Name != sliceIdent.Name {
+	if pass.nodeString(call.Args[0]) != pass.nodeString(sliceExpr) {
 		return false
 	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
@@ -843,4 +959,66 @@ func (pass *Pass) checkCompositeLit(n *ast.CompositeLit) {
 	if len(lines) < len(n.Elts) {
 		pass.report(n, "multi-line struct initialization must have one field per line")
 	}
+}
+
+// checkMultilineString warns about multi-line string concatenations ("a\n" + "b\n")
+// that can be written as raw string literals (`...`).
+func (pass *Pass) checkMultilineString(n *ast.BinaryExpr, visited map[*ast.BinaryExpr]bool) {
+	if n.Op != token.ADD || visited[n] {
+		return
+	}
+	var lits []*ast.BasicLit
+	ok := true
+	var collect func(e ast.Expr)
+	collect = func(e ast.Expr) {
+		if bin, isBin := e.(*ast.BinaryExpr); isBin && bin.Op == token.ADD {
+			visited[bin] = true
+			collect(bin.X)
+			collect(bin.Y)
+			return
+		}
+		lit, isLit := e.(*ast.BasicLit)
+		if !isLit || lit.Kind != token.STRING || !strings.HasPrefix(lit.Value, `"`) {
+			ok = false
+			return
+		}
+		lits = append(lits, lit)
+	}
+	collect(n)
+	if ok {
+		pass.checkStringLitRun(lits)
+	}
+}
+
+func (pass *Pass) checkStringLitRun(lits []*ast.BasicLit) {
+	if len(lits) < 2 {
+		return
+	}
+	startPos := pass.Fset.Position(lits[0].Pos())
+	endPos := pass.Fset.Position(lits[len(lits)-1].End())
+	if startPos.Line == endPos.Line {
+		return
+	}
+	var full strings.Builder
+	for i, lit := range lits {
+		val, err := strconv.Unquote(lit.Value)
+		if err != nil || strings.Contains(val, "`") {
+			return
+		}
+		for _, r := range val {
+			if r != '\n' && !unicode.IsPrint(r) {
+				return
+			}
+		}
+		if i < len(lits)-1 && !strings.HasSuffix(val, "\n") {
+			return
+		}
+		full.WriteString(val)
+	}
+	str := full.String()
+	// Ignore strings that start with a newline or only have trailing newlines.
+	if strings.HasPrefix(str, "\n") || !strings.Contains(strings.TrimRight(str, "\n"), "\n") {
+		return
+	}
+	pass.report(lits[0], "Use raw string literals (`...`) for multi-line strings instead of concatenation")
 }

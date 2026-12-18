@@ -9,11 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/syzkaller/pkg/corpus"
 	"github.com/google/syzkaller/pkg/manager"
 	"github.com/google/syzkaller/pkg/report"
 	"github.com/google/syzkaller/pkg/repro"
 	_ "github.com/google/syzkaller/prog/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const testTimeout = 15 * time.Second
@@ -177,6 +179,30 @@ func TestDiffFailBaseCrashEarly(t *testing.T) {
 	assert.False(t, runReproCalled, "WaitRepro should not be called")
 }
 
+func TestDiffNoRepro(t *testing.T) {
+	// Reproduction is disabled -> Patched crashes are recorded without reproducing.
+	env := newTestEnv(t, &Config{
+		runRepro: func(context.Context, []byte, repro.Environment) (*repro.Result, *repro.Stats, error) {
+			t.Error("repro must not be called")
+			return nil, nil, nil
+		},
+	})
+	defer env.close()
+	env.new.ConfigVal.Reproduce = false
+
+	env.new.FinishCorpusTriage()
+	env.start()
+
+	env.new.CrashesCh <- &report.Report{Title: "crash_title", Report: []byte("log")}
+	require.Eventually(t, func() bool {
+		bugs := env.diffCtx.store.List()
+		return len(bugs) == 1 && bugs[0].Patched.Crashes == 1
+	}, testTimeout, 10*time.Millisecond)
+	bug := env.diffCtx.store.List()[0]
+	assert.Equal(t, manager.DiffBugStatus(""), bug.Status)
+	assert.NotEmpty(t, bug.Patched.Report)
+}
+
 func TestDiffRetryRepro(t *testing.T) {
 	// Patched kernel crashes -> Repro fails -> Retried until max attempts.
 	reproCalled := make(chan struct{}, 10)
@@ -208,5 +234,54 @@ func TestDiffRetryRepro(t *testing.T) {
 	case <-reproCalled:
 		t.Fatalf("unexpected repro")
 	default:
+	}
+}
+
+func TestMonitorPatchedCoverage(t *testing.T) {
+	area := func(name string, pc uint64) corpus.FocusArea {
+		return corpus.FocusArea{Name: name, CoverPCs: map[uint64]struct{}{pc: {}}}
+	}
+	// The area that lets the fuzzer still cover the rest of the kernel.
+	restOfKernel := corpus.FocusArea{Weight: 1.0}
+	tests := []struct {
+		name    string
+		areas   []corpus.FocusArea
+		progs   map[string]int
+		wantErr error
+	}{
+		{
+			name:  "no focus areas",
+			areas: []corpus.FocusArea{restOfKernel},
+		},
+		{
+			name:  "patched code reached",
+			areas: []corpus.FocusArea{area(symbolsArea, 1), area(filesArea, 2), restOfKernel},
+			progs: map[string]int{symbolsArea: 1, "": 10},
+		},
+		{
+			// The AI-suggested area is related enough to the patch, so keep fuzzing.
+			// Note that it comes after the "rest of the kernel" one.
+			name:  "only ai_focus reached",
+			areas: []corpus.FocusArea{area(symbolsArea, 1), restOfKernel, area("ai_focus", 2)},
+			progs: map[string]int{"ai_focus": 1, "": 10},
+		},
+		{
+			name:    "only the rest of the kernel reached",
+			areas:   []corpus.FocusArea{area(symbolsArea, 1), restOfKernel, area("ai_focus", 2)},
+			progs:   map[string]int{"": 10},
+			wantErr: ErrPatchedAreaNotReached,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			env := newTestEnv(t, &Config{FuzzToReachPatched: time.Millisecond})
+			env.new.FinishCorpusTriage()
+			env.new.CoverFiltersVal = manager.CoverageFilters{Areas: test.areas}
+			env.new.ProgsPerAreaVal = test.progs
+
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+			assert.ErrorIs(t, env.diffCtx.monitorPatchedCoverage(ctx), test.wantErr)
+		})
 	}
 }

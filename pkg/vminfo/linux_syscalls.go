@@ -62,7 +62,7 @@ func linuxSupportedLSM(ctx *checkContext, call *prog.Syscall) string {
 }
 
 var linuxSyscallChecks = map[string]func(*checkContext, *prog.Syscall) string{
-	"openat":                        supportedOpenat,
+	"openat":                        linuxSupportedOpenat,
 	"mount":                         linuxSupportedMount,
 	"socket":                        linuxSupportedSocket,
 	"socketpair":                    linuxSupportedSocket,
@@ -112,6 +112,8 @@ var linuxSyscallChecks = map[string]func(*checkContext, *prog.Syscall) string{
 	"syz_pidfd_open":                alwaysSupported,
 	"syz_create_resource":           alwaysSupported,
 	"syz_kfuzztest_run":             alwaysSupported,
+	"syz_vhost_vsock_setup":         linuxSyzVhostVsockSupported,
+	"syz_vhost_vsock_send":          linuxSyzVhostVsockSupported,
 }
 
 func linuxSyzOpenDevSupported(ctx *checkContext, call *prog.Syscall) string {
@@ -176,6 +178,25 @@ func linuxNetInjectionSupported(ctx *checkContext, call *prog.Syscall) string {
 	return ctx.rootCanOpen("/dev/net/tun")
 }
 
+// linuxTapClasses maps openat calls for the /macvtap0 and /ipvtap0 nodes to the corresponding sysfs classes.
+// The nodes are created by the executor in the sandbox root only for sandbox=none (mknod requires
+// CAP_MKNOD in the initial user namespace) and only when net devices are enabled, which is not
+// the case during the machine check, so we cannot check them with a plain openat.
+var linuxTapClasses = map[string]string{
+	"openat$macvtap": "/sys/class/macvtap",
+	"openat$ipvtap":  "/sys/class/ipvtap",
+}
+
+func linuxSupportedOpenat(ctx *checkContext, call *prog.Syscall) string {
+	if class, ok := linuxTapClasses[call.Name]; ok {
+		if reason := ctx.onlySandboxNone(); reason != "" {
+			return reason
+		}
+		return ctx.canOpen(class)
+	}
+	return supportedOpenat(ctx, call)
+}
+
 func linuxSyzOpenProcfsSupported(ctx *checkContext, call *prog.Syscall) string {
 	return ctx.canOpen("/proc/cmdline")
 }
@@ -211,6 +232,11 @@ func linuxSyzKvmSupported(ctx *checkContext, call *prog.Syscall) string {
 		"syz_kvm_add_vcpu$riscv64", "syz_kvm_assert_syzos_kvm_exit$riscv64",
 		"syz_kvm_assert_syzos_uexit$riscv64":
 		if ctx.target.Arch == targets.RiscV64 {
+			return ""
+		}
+	case "syz_kvm_setup_cpu$loong64", "syz_kvm_assert_reg$loong64", "syz_kvm_assert_syzos_kvm_exit$loong64",
+		"syz_kvm_setup_syzos_vm$loong64", "syz_kvm_add_vcpu$loong64", "syz_kvm_assert_syzos_uexit$loong64":
+		if ctx.target.Arch == targets.Loong64 {
 			return ""
 		}
 	case "syz_kvm_setup_cpu$ppc64":
@@ -337,6 +363,10 @@ func linuxBtfVmlinuxSupported(ctx *checkContext, call *prog.Syscall) string {
 
 func linuxSyzUsbIPSupported(ctx *checkContext, call *prog.Syscall) string {
 	return ctx.canWrite("/sys/devices/platform/vhci_hcd.0/attach")
+}
+
+func linuxSyzVhostVsockSupported(ctx *checkContext, call *prog.Syscall) string {
+	return ctx.canOpen("/dev/vhost-vsock")
 }
 
 func linuxWifiEmulationSupported(ctx *checkContext, call *prog.Syscall) string {

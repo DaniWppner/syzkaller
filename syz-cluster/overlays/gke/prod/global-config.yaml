@@ -36,6 +36,10 @@ emailReporting:
     client: gke-email-reporter
     from: syzbot@syzkaller.appspotmail.com
     contextPrefix: ci
+  disableTestCommand:
+    message: |-
+      Patch testing via #syz test is temporarily disabled.
+      Sorry for the inconvenience.
 
 aiConfig:
   geminiAPIKey: "gcp-secret:syz-cluster-gemini-key"
@@ -123,67 +127,3 @@ trees:
     URL: https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable.git
     email_lists:
       - stable@vger.kernel.org
-
-
-fuzz_targets:
-  - email_lists:
-      - kvm@vger.kernel.org
-    path_regexps:
-      - "kvm|virt"
-    focus: kvm
-    corpus_url: https://storage.googleapis.com/syzkaller/corpus/ci-upstream-kasan-gce-root-corpus.db
-    campaigns:
-      - track: KASAN
-        kernel_config: upstream-apparmor-kasan.config
-  - email_lists:
-      - io-uring@vger.kernel.org
-    path_regexps:
-      - "io_uring"
-    focus: io_uring
-    corpus_url: https://storage.googleapis.com/syzkaller/corpus/ci-upstream-kasan-gce-root-corpus.db
-    campaigns:
-      - track: KASAN
-        kernel_config: upstream-apparmor-kasan.config
-  - email_lists:
-      - bpf@vger.kernel.org
-    path_regexps:
-      - "bpf"
-    focus: bpf
-    corpus_url: https://storage.googleapis.com/syzkaller/corpus/ci-upstream-bpf-kasan-gce-corpus.db
-    campaigns:
-      - track: KASAN
-        kernel_config: upstream-apparmor-kasan.config
-  - email_lists:
-      - netdev@vger.kernel.org
-      - netfilter-devel@vger.kernel.org
-      - linux-wireless@vger.kernel.org
-    path_regexps:
-      - "^net/|^drivers/net/|include/net/"
-    focus: net
-    corpus_url: https://storage.googleapis.com/syzkaller/corpus/ci-upstream-net-kasan-gce-corpus.db
-    campaigns:
-      - track: KASAN
-        kernel_config: upstream-apparmor-kasan.config
-  - email_lists:
-      - linux-fsdevel@vger.kernel.org
-      - linux-block@vger.kernel.org
-      - linux-unionfs@vger.kernel.org
-      - linux-ext4@vger.kernel.org
-    path_regexps:
-      - "^fs/|^block/|drivers/block"
-    focus: fs
-    corpus_url: https://storage.googleapis.com/syzkaller/corpus/ci2-upstream-fs-corpus.db
-    campaigns:
-      - track: KASAN
-        kernel_config: upstream-apparmor-kasan.config
-  - email_lists:
-      - linux-mm@kvack.org
-    corpus_url: https://storage.googleapis.com/syzkaller/corpus/ci-upstream-kasan-gce-root-corpus.db
-    campaigns:
-      - track: KASAN
-        kernel_config: upstream-apparmor-kasan.config
-        skip_cover_check: true
-  - corpus_url: https://storage.googleapis.com/syzkaller/corpus/ci-upstream-kasan-gce-root-corpus.db
-    campaigns:
-      - track: KASAN
-        kernel_config: upstream-apparmor-kasan.config

@@ -5,6 +5,7 @@ package vcs
 
 import (
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -92,10 +93,12 @@ func TestGitParseReleaseTags(t *testing.T) {
 	input := `
 v3.1
 v2.6.12
+v2.6.12-rc2
 v2.6.39
 v3.0
 v3.10
 v2.6.13
+v2.6.13-rc1
 v3.11
 v3.19
 v3.9
@@ -151,7 +154,9 @@ v1.
 		"v2.6.39",
 		"v2.6.32",
 		"v2.6.13",
+		"v2.6.13-rc1",
 		"v2.6.12",
+		"v2.6.12-rc2",
 		"v2.6-rc5",
 		"v2.6-rc2",
 	}
@@ -222,22 +227,41 @@ func TestContains(t *testing.T) {
 	// We expect Contains to return true, if commit is in current checkout.
 	repo.Git("checkout", "-b", "branch-a")
 	repo.Git("commit", "--no-edit", "--allow-empty", "-m", "target")
-	commitA, _ := repo.repo.Commit(HEAD)
-	if contained, _ := repo.repo.Contains(commitA.Hash); !contained {
-		t.Fatalf("contains claims commit that should be present is not")
-	}
-	if contained, _ := repo.repo.Contains("fake-hash"); contained {
-		t.Fatalf("contains claims commit that is not present is present")
-	}
+	commitA, err := repo.repo.Commit(HEAD)
+	require.NoError(t, err)
+	contained, err := repo.repo.Contains(commitA.Hash)
+	require.NoError(t, err)
+	require.True(t, contained, "contains claims commit that should be present is not")
+
+	// A missing commit is not contained, a malformed one is an error.
+	const missingHash = "0000000000000000000000000000000000000000"
+	contained, err = repo.repo.Contains(missingHash)
+	require.NoError(t, err)
+	require.False(t, contained, "contains claims commit that is not present is present")
+
+	contained, err = repo.repo.Contains("fake-hash")
+	require.Error(t, err)
+	require.False(t, contained)
+
+	// Unlike Contains, ContainedIn reports a missing commit as an error.
+	contained, err = repo.repo.ContainedIn(HEAD, missingHash)
+	require.Error(t, err)
+	require.False(t, contained)
 
 	// Commits must only be searched for from the checkedout HEAD.
 	repo.Git("checkout", "-b", "branch-b")
 	repo.Git("commit", "--no-edit", "--allow-empty", "-m", "target")
-	commitB, _ := repo.repo.Commit(HEAD)
+	commitB, err := repo.repo.Commit(HEAD)
+	require.NoError(t, err)
 	repo.Git("checkout", "branch-a")
-	if contained, _ := repo.repo.Contains(commitB.Hash); contained {
-		t.Fatalf("contains found commit that is not in current branch")
-	}
+	contained, err = repo.repo.Contains(commitB.Hash)
+	require.NoError(t, err)
+	require.False(t, contained, "contains found commit that is not in current branch")
+
+	// A missing or malformed parent is an error as well.
+	contained, err = repo.repo.ContainedIn("fake-parent", commitA.Hash)
+	require.Error(t, err)
+	require.False(t, contained)
 }
 
 func TestLatestCommits(t *testing.T) {
@@ -251,9 +275,9 @@ func TestLatestCommits(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, got, 2, "expected 2 commits")
 	for i, commit := range got {
-		if contained, _ := repo.repo.Contains(commit.Hash); !contained {
-			t.Fatalf("commit %d is not contained", i)
-		}
+		contained, err := repo.repo.Contains(commit.Hash)
+		require.NoError(t, err)
+		require.Truef(t, contained, "commit %d is not contained", i)
 	}
 
 	// Now ignore the first commit.
@@ -261,9 +285,38 @@ func TestLatestCommits(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, got2, 1, "expected 1 commit")
 	assert.Equal(t, got2[0].Hash, got[0].Hash, "expected to see the HEAD commit")
+}
 
-	// TODO: test the afterDate argument.
-	// It will require setting the GIT_COMMITTER_DATE env variable.
+func TestLatestCommitsAfterDate(t *testing.T) {
+	baseDir := t.TempDir()
+	repo := MakeTestRepo(t, baseDir)
+
+	repo.Git("checkout", "-b", "branch-a")
+	repo.CommitChangeAt("old commit", time.Date(2024, 1, 1, 0, 0, 0, 0, time.FixedZone("", 0)))
+	repo.CommitChangeAt("new commit", time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("", 0)))
+
+	got, err := repo.repo.LatestCommits("", time.Date(2023, 1, 1, 0, 0, 0, 0, time.FixedZone("", 0)))
+	assert.NoError(t, err)
+	assert.Len(t, got, 2, "expected 2 commits")
+	for i, commit := range got {
+		contained, err := repo.repo.Contains(commit.Hash)
+		require.NoError(t, err)
+		require.Truef(t, contained, "commit %d is not contained", i)
+	}
+
+	// The cutoff falls between the two commits, so only the newer one is returned.
+	got2, err := repo.repo.LatestCommits("", time.Date(2025, 1, 1, 0, 0, 0, 0, time.FixedZone("", 0)))
+	assert.NoError(t, err)
+	assert.Len(t, got2, 1, "expected 1 commit")
+	assert.Equal(t, got2[0].Hash, got[0].Hash, "expected to see the HEAD commit")
+	wantDate := time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("", 0))
+	require.Truef(t, wantDate.Equal(got[0].CommitDate),
+		"want date %v, got %v", wantDate, got[0].CommitDate)
+
+	// Now cutoff all commits.
+	got3, err := repo.repo.LatestCommits("", time.Date(2027, 1, 1, 0, 0, 0, 0, time.FixedZone("", 0)))
+	assert.NoError(t, err)
+	assert.Nil(t, got3)
 }
 
 func TestObject(t *testing.T) {
@@ -311,6 +364,134 @@ index 103167d..fbf7a68 100644
 \ No newline at end of file
 `)
 	require.Equal(t, patch, com.Patch)
+}
+
+func TestObjectReader(t *testing.T) {
+	baseDir := t.TempDir()
+	repo := MakeTestRepo(t, baseDir)
+	subdir := filepath.Join(baseDir, "subdir")
+	require.NoError(t, osutil.MkdirAll(subdir))
+	require.NoError(t, osutil.SandboxChown(subdir))
+
+	firstRev := []byte("First revision")
+	secondRev := []byte("Second revision")
+	spaceContent := []byte("file with spaces\n")
+	nestedContent := []byte("nested content\n")
+
+	commit1 := repo.CommitChangeset("first",
+		FileContent{"object.txt", string(firstRev)},
+		FileContent{"empty.txt", ""},
+		FileContent{"with space.txt", string(spaceContent)},
+		FileContent{"subdir/nested.txt", string(nestedContent)},
+	)
+	repo.Git("update-index", "--add", "--cacheinfo",
+		"160000,1111111111111111111111111111111111111111,mysub")
+	commit2 := repo.CommitChangeset("second",
+		FileContent{"object.txt", string(secondRev)},
+		FileContent{"only_second.txt", "only in second"},
+	)
+
+	reader, err := repo.repo.NewObjectReader()
+	require.NoError(t, err)
+	defer reader.Close()
+
+	data, err := reader.Object("object.txt", commit1.Hash)
+	require.NoError(t, err)
+	require.Equal(t, firstRev, data)
+
+	data, err = reader.Object("object.txt", commit2.Hash)
+	require.NoError(t, err)
+	require.Equal(t, secondRev, data)
+
+	data, err = reader.Object("empty.txt", commit1.Hash)
+	require.NoError(t, err)
+	require.Empty(t, data)
+
+	data, err = reader.Object("with space.txt", commit1.Hash)
+	require.NoError(t, err)
+	require.Equal(t, spaceContent, data)
+
+	data, err = reader.Object("subdir/nested.txt", commit1.Hash)
+	require.NoError(t, err)
+	require.Equal(t, nestedContent, data)
+
+	// Missing file and missing commit return ErrObjectNotFound and keep the reader usable.
+	_, err = reader.Object("only_second.txt", commit1.Hash)
+	require.ErrorIs(t, err, ErrObjectNotFound)
+
+	_, err = reader.Object("missing with space.txt", commit2.Hash)
+	require.ErrorIs(t, err, ErrObjectNotFound)
+
+	_, err = reader.Object("object.txt", "0000000000000000000000000000000000000000")
+	require.ErrorIs(t, err, ErrObjectNotFound)
+
+	// A directory resolves to a tree object; reader must drain it and return ErrObjectNotFound.
+	_, err = reader.Object("subdir", commit1.Hash)
+	require.ErrorIs(t, err, ErrObjectNotFound)
+
+	// A submodule gitlink whose commit is absent returns ErrObjectNotFound and keeps the reader usable.
+	_, err = reader.Object("mysub", commit2.Hash)
+	require.ErrorIs(t, err, ErrObjectNotFound)
+
+	// Relative paths staying inside the repo resolve normally; paths escaping the repo return
+	// ErrObjectNotFound instead of terminating git cat-file --batch.
+	data, err = reader.Object("./object.txt", commit1.Hash)
+	require.NoError(t, err)
+	require.Equal(t, firstRev, data)
+
+	data, err = reader.Object("./subdir/../object.txt", commit1.Hash)
+	require.NoError(t, err)
+	require.Equal(t, firstRev, data)
+
+	for _, escaping := range []string{
+		"../a.txt",
+		"./../a.txt",
+		"../",
+		"./..",
+		"./subdir/../../a.txt",
+		"./",
+		"./subdir/..",
+	} {
+		_, err = reader.Object(escaping, commit1.Hash)
+		require.ErrorIs(t, err, ErrObjectNotFound, "path=%q", escaping)
+	}
+
+	// Invalid specs fail without returning ErrObjectNotFound or breaking the reader.
+	for _, tc := range [][2]string{
+		{"", commit1.Hash},
+		{"object.txt", ""},
+		{"bad\nname.txt", commit1.Hash},
+		{"object.txt", "HEAD:object.txt"},
+	} {
+		_, err = reader.Object(tc[0], tc[1])
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrObjectNotFound)
+	}
+
+	// Reader must still be synchronized and usable after missing, tree, and invalid queries.
+	data, err = reader.Object("only_second.txt", commit2.Hash)
+	require.NoError(t, err)
+	require.Equal(t, []byte("only in second"), data)
+
+	require.NoError(t, reader.Close())
+	// Close is idempotent.
+	require.NoError(t, reader.Close())
+
+	// Object after Close returns a non-ErrObjectNotFound error.
+	_, err = reader.Object("object.txt", commit1.Hash)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrObjectNotFound)
+
+	// A broken/non-git repository returns a non-ErrObjectNotFound error with git stderr.
+	nonGitDir := osutil.SandboxTempDir(t)
+	badRepo := newGitRepo(nonGitDir, nil, nil)
+	badReader, err := badRepo.NewObjectReader()
+	require.NoError(t, err)
+	_, err = badReader.Object("object.txt", commit1.Hash)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrObjectNotFound)
+	require.Contains(t, err.Error(), "not a git repository")
+	require.NoError(t, badReader.Close())
 }
 
 func TestMergeBase(t *testing.T) {
@@ -370,7 +551,7 @@ func TestMergeBase(t *testing.T) {
 }
 
 func TestGitCustomRefs(t *testing.T) {
-	remoteRepoDir := t.TempDir()
+	remoteRepoDir := osutil.SandboxTempDir(t)
 	remote := MakeTestRepo(t, remoteRepoDir)
 	remote.Git("commit", "--no-edit", "--allow-empty", "-m", "base commit")
 	remote.Git("checkout", "-b", "base_branch")
@@ -389,7 +570,7 @@ func TestGitCustomRefs(t *testing.T) {
 	remote.Git("branch", "-D", "temp_branch")
 
 	// Create a local repo.
-	localRepoDir := t.TempDir()
+	localRepoDir := osutil.SandboxTempDir(t)
 	local := newGitRepo(localRepoDir, nil, nil)
 
 	// Fetch the commit from the custom ref.
@@ -398,7 +579,7 @@ func TestGitCustomRefs(t *testing.T) {
 }
 
 func TestGitRemoteTags(t *testing.T) {
-	remoteRepoDir := t.TempDir()
+	remoteRepoDir := osutil.SandboxTempDir(t)
 	remote := MakeTestRepo(t, remoteRepoDir)
 	remote.Git("commit", "--no-edit", "--allow-empty", "-m", "base commit")
 	remote.Git("checkout", "-b", "base_branch")
@@ -410,7 +591,7 @@ func TestGitRemoteTags(t *testing.T) {
 	remote.Git("tag", "v2.0")
 
 	// Create a local repo.
-	localRepoDir := t.TempDir()
+	localRepoDir := osutil.SandboxTempDir(t)
 	local := newGitRepo(localRepoDir, nil, nil)
 
 	// Ensure all tags were fetched.
@@ -423,7 +604,7 @@ func TestGitRemoteTags(t *testing.T) {
 }
 
 func TestGitFetchShortHash(t *testing.T) {
-	remoteRepoDir := t.TempDir()
+	remoteRepoDir := osutil.SandboxTempDir(t)
 	remote := MakeTestRepo(t, remoteRepoDir)
 	remote.Git("commit", "--no-edit", "--allow-empty", "-m", "base commit")
 	remote.Git("checkout", "-b", "base_branch")
@@ -433,7 +614,7 @@ func TestGitFetchShortHash(t *testing.T) {
 	refCommit, _ := remote.repo.Commit(HEAD)
 
 	// Create a local repo.
-	localRepoDir := t.TempDir()
+	localRepoDir := osutil.SandboxTempDir(t)
 	local := newGitRepo(localRepoDir, nil, nil)
 
 	// Fetch the commit from the custom ref.
@@ -493,6 +674,12 @@ func TestGitFileHashes(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEmpty(t, map2["object.txt"])
 	assert.NotEmpty(t, map2["object2.txt"])
+
+	// Filenames starting with '-' must not be interpreted as git ls-tree flags.
+	map3, err := repo.repo.fileHashes(commit2.Hash, []string{"--invalid-flag-injection", "object.txt"})
+	require.NoError(t, err)
+	assert.NotEmpty(t, map3["object.txt"])
+	assert.Empty(t, map3["--invalid-flag-injection"])
 }
 
 func TestBaseForDiff(t *testing.T) {

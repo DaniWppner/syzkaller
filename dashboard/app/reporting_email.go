@@ -23,7 +23,7 @@ import (
 
 	"cloud.google.com/go/civil"
 	"github.com/google/syzkaller/dashboard/dashapi"
-	"github.com/google/syzkaller/pkg/cover"
+	"github.com/google/syzkaller/pkg/cover/heatmap"
 	"github.com/google/syzkaller/pkg/coveragedb"
 	"github.com/google/syzkaller/pkg/email"
 	"github.com/google/syzkaller/pkg/email/lore"
@@ -62,23 +62,23 @@ const (
 	// treat it as a comment for a previous patch.
 	replySubjectPrefix = "Re: "
 
-	replyNoBugID = "I see the command but can't find the corresponding bug.\n" +
-		"Please resend the email to %[1]v address\n" +
-		"that is the sender of the bug report (also present in the Reported-by tag)."
-	replyAmbiguousBugID = "I see the command, but I cannot identify the bug that was meant.\n" +
-		"Several bugs with the exact same title were earlier sent to the mailing list.\n" +
-		"Please resend the email to %[1]v address\n" +
-		"that is the sender of the original bug report (also present in the Reported-by tag)."
-	replyBadBugID = "I see the command but can't find the corresponding bug.\n" +
-		"The email is sent to  %[1]v address\n" +
-		"but the HASH does not correspond to any known bug.\n" +
-		"Please double check the address."
-	replyMalformedSyzTest = "I've failed to parse your command.\n" +
-		"Did you perhaps forget to provide the branch name, or added an extra ':'?\n" +
-		"Please use one of the two supported formats:\n" +
-		"1. #syz test\n" +
-		"2. #syz test: repo branch-or-commit-hash\n" +
-		"Note the lack of ':' in option 1."
+	replyNoBugID = `I see the command but can't find the corresponding bug.
+Please resend the email to %[1]v address
+that is the sender of the bug report (also present in the Reported-by tag).`
+	replyAmbiguousBugID = `I see the command, but I cannot identify the bug that was meant.
+Several bugs with the exact same title were earlier sent to the mailing list.
+Please resend the email to %[1]v address
+that is the sender of the original bug report (also present in the Reported-by tag).`
+	replyBadBugID = `I see the command but can't find the corresponding bug.
+The email is sent to  %[1]v address
+but the HASH does not correspond to any known bug.
+Please double check the address.`
+	replyMalformedSyzTest = `I've failed to parse your command.
+Did you perhaps forget to provide the branch name, or added an extra ':'?
+Please use one of the two supported formats:
+1. #syz test
+2. #syz test: repo branch-or-commit-hash
+Note the lack of ':' in option 1.`
 )
 
 var mailingLists map[string]bool
@@ -215,8 +215,8 @@ func coverageTable(ctx context.Context, ns string, fromTo []coveragedb.TimePerio
 	if err != nil {
 		return "", fmt.Errorf("coveragedb.FilesCoverageWithDetails: %w", err)
 	}
-	templData := cover.FilesCoverageToTemplateData(covAndDates, ns)
-	cover.FormatResult(templData, cover.Format{
+	templData := heatmap.FilesCoverageToTemplateData(covAndDates, ns)
+	heatmap.FormatResult(templData, heatmap.Format{
 		OrderByCoveredLinesDrop:   true,
 		FilterMinCoveredLinesDrop: minDrop,
 	})
@@ -469,6 +469,9 @@ func emailReport(ctx context.Context, rep *dashapi.BugReport) error {
 		// This is default, so don't include the info.
 		rep.UserSpaceArch = ""
 	}
+	if rep.AIRootCause != nil {
+		rep.AIRootCause.Summary = email.WordWrap(rep.AIRootCause.Summary, 80)
+	}
 	templ := ""
 	switch rep.Type {
 	case dashapi.ReportNew, dashapi.ReportRepro:
@@ -661,8 +664,7 @@ func processInboxEmail(ctx context.Context, msg *email.Email, inbox *PerInboxCon
 	for _, email := range msg.Cc {
 		delete(needForwardTo, email)
 	}
-	missing := slices.Collect(maps.Keys(needForwardTo))
-	slices.Sort(missing)
+	missing := slices.Sorted(maps.Keys(needForwardTo))
 	if len(missing) == 0 {
 		// Everything's OK.
 		log.Infof(ctx, "email %q has all necessary lists in Cc", msg.MessageID)
@@ -845,6 +847,8 @@ func handleBugCommand(ctx context.Context, bugInfo *bugInfoResult, msg *email.Em
 			}
 		case email.CmdUnCC:
 			cmd.CC = []string{msg.Author}
+		case email.CmdHold, email.CmdUnhold:
+			return fmt.Sprintf("#syz %v only works in reply to AI-generated patches of the bug.", command.Str)
 		default:
 			if command.Command != email.CmdUnknown {
 				log.Errorf(ctx, "unknown email command %v %q", command.Command, command.Str)
@@ -907,6 +911,17 @@ var emailCmdToStatus = map[email.Command]dashapi.BugStatus{
 
 func handleTestCommand(ctx context.Context, info *bugInfoResult,
 	msg *email.Email, command *email.SingleCommand) string {
+	if info.bug.sanitizeAccess(ctx, AccessPublic) != AccessPublic {
+		log.Warningf(ctx, "%v: bug is not AccessPublic, patch testing request is denied", info.bug.Title)
+		return ""
+	}
+	// Check it before parsing the arguments so that the user gets the relevant reply.
+	// Blocked users are denied silently in handleTestRequest.
+	if !slices.Contains(getConfig(ctx).EmailBlocklist, msg.Author) {
+		if err := checkTestCommandEnabled(ctx, info.bug, info.bugReporting); err != nil {
+			return testRequestErrorReply(ctx, err)
+		}
+	}
 	args := strings.Fields(command.Args)
 	if len(args) != 0 && len(args) != 2 {
 		return replyMalformedSyzTest
@@ -915,11 +930,6 @@ func handleTestCommand(ctx context.Context, info *bugInfoResult,
 	if len(args) == 2 {
 		repo, branch = args[0], args[1]
 	}
-	if info.bug.sanitizeAccess(ctx, AccessPublic) != AccessPublic {
-		log.Warningf(ctx, "%v: bug is not AccessPublic, patch testing request is denied", info.bug.Title)
-		return ""
-	}
-	reply := ""
 	err := handleTestRequest(ctx, &testReqArgs{
 		bug:          info.bug,
 		bugKey:       info.bugKey,
@@ -933,22 +943,31 @@ func handleTestCommand(ctx context.Context, info *bugInfoResult,
 		jobCC:        msg.Cc,
 	})
 	if err != nil {
-		var testDenied *TestRequestDeniedError
-		var badTest *BadTestRequestError
-		switch {
-		case errors.As(err, &testDenied):
-			// Don't send a reply in this case.
-			log.Errorf(ctx, "patch test request denied: %v", testDenied)
-		case errors.As(err, &badTest):
-			reply = badTest.Error()
-		default:
-			// Don't leak any details to the reply email.
-			reply = "Processing failed due to an internal error"
-			// .. but they are useful for debugging, so we'd like to see it on the Admin page.
-			log.Errorf(ctx, "handleTestRequest error: %v", err)
-		}
+		return testRequestErrorReply(ctx, err)
 	}
-	return reply
+	return ""
+}
+
+// testRequestErrorReply converts a test request processing error into an email reply.
+func testRequestErrorReply(ctx context.Context, err error) string {
+	var testDenied *TestRequestDeniedError
+	var cmdDisabled *TestCommandDisabledError
+	var badTest *BadTestRequestError
+	switch {
+	case errors.As(err, &testDenied):
+		// Don't send a reply in this case.
+		log.Errorf(ctx, "patch test request denied: %v", testDenied)
+	case errors.As(err, &cmdDisabled):
+		// Patch testing is silently disabled, don't send a reply (it's logged in checkTestCommandEnabled).
+	case errors.As(err, &badTest):
+		return badTest.Error()
+	default:
+		// The details are useful for debugging, so we'd like to see them on the Admin page.
+		log.Errorf(ctx, "handleTestRequest error: %v", err)
+		// But don't leak any details to the reply email.
+		return "Processing failed due to an internal error"
+	}
+	return ""
 }
 
 var (
@@ -996,7 +1015,8 @@ func handleSetCommand(ctx context.Context, bug *Bug, msg *email.Email,
 	}
 	label, values := BugLabelType(match[1]), match[2]
 	log.Infof(ctx, "bug=%q label=%s values=%s", bug.displayTitle(), label, values)
-	if !labelSet.FindLabel(label) {
+	// Email senders are not authenticated, so only public labels can be managed via emails.
+	if !labelSet.FindLabel(label) || labelAccessLevel(label) != AccessPublic {
 		return fmt.Sprintf(setCmdUnknownLabel, label, labelSet.Help())
 	}
 	var labels []BugLabel
@@ -1040,19 +1060,33 @@ func handleUnsetCommand(ctx context.Context, bug *Bug, msg *email.Email,
 		return unsetBugCmdFormat
 	}
 	var labels []BugLabelType
+	// Labels that cannot be managed via emails are reported as not found
+	// in order not to reveal their presence.
+	hidden := map[BugLabelType]struct{}{}
 	for _, name := range unique(setCmdArgSplitRe.Split(command.Args, -1)) {
-		labels = append(labels, BugLabelType(name))
+		label := BugLabelType(name)
+		if labelAccessLevel(label) != AccessPublic {
+			hidden[label] = struct{}{}
+			continue
+		}
+		labels = append(labels, label)
 	}
 
-	var notFound map[BugLabelType]struct{}
+	notFound := hidden
 	var notFoundErr = fmt.Errorf("some labels were not found")
-	err := updateSingleBug(ctx, bug.key(ctx), func(bug *Bug) error {
-		notFound = bug.UnsetLabels(labels...)
-		if len(notFound) > 0 {
-			return notFoundErr
-		}
-		return nil
-	})
+	var err error
+	if len(labels) == 0 {
+		err = notFoundErr
+	} else {
+		err = updateSingleBug(ctx, bug.key(ctx), func(bug *Bug) error {
+			notFound = bug.UnsetLabels(labels...)
+			maps.Copy(notFound, hidden)
+			if len(notFound) > 0 {
+				return notFoundErr
+			}
+			return nil
+		})
+	}
 	if err == notFoundErr {
 		var names []string
 		for label := range notFound {

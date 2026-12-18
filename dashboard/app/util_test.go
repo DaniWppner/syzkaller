@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -30,10 +31,12 @@ import (
 	"github.com/google/syzkaller/dashboard/api"
 	"github.com/google/syzkaller/dashboard/app/aidb"
 	"github.com/google/syzkaller/dashboard/dashapi"
+	"github.com/google/syzkaller/pkg/aflow/ai"
 	"github.com/google/syzkaller/pkg/covermerger"
 	"github.com/google/syzkaller/pkg/email"
 	pkgspanner "github.com/google/syzkaller/pkg/spanner"
 	"github.com/google/syzkaller/pkg/subsystem"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/appengine/v2"
 	"google.golang.org/appengine/v2/aetest"
@@ -158,8 +161,7 @@ func expectFailureStatus(t *testing.T, err error, code int) {
 	if err == nil {
 		t.Fatalf("expected to fail as %d, but it does not", code)
 	}
-	var httpErr *HTTPError
-	if !errors.As(err, &httpErr) || httpErr.Code != code {
+	if httpErr, ok := errors.AsType[*HTTPError](err); !ok || httpErr.Code != code {
 		t.Fatalf("expected to fail as %d, but it failed as %v", code, err)
 	}
 }
@@ -368,24 +370,46 @@ func (ctx *Ctx) POST(url, body string) ([]byte, error) {
 	return w.Body.Bytes(), nil
 }
 
-// POST sends an admin-authorized HTTP POST form to the app.
+// POSTForm sends an admin-authorized HTTP POST form to the app.
 func (ctx *Ctx) POSTForm(url string, form url.Values) ([]byte, error) {
-	w, err := ctx.httpRequest("POST", url, form.Encode(),
-		"application/x-www-form-urlencoded", AccessAdmin)
+	return ctx.AuthPOSTForm(AccessAdmin, url, form)
+}
+
+// AuthPOSTForm sends HTTP POST form to the app with the specified authorization.
+func (ctx *Ctx) AuthPOSTForm(access AccessLevel, targetURL string, form url.Values) ([]byte, error) {
+	cloned := make(url.Values, len(form)+1)
+	maps.Copy(cloned, form)
+	if !cloned.Has(csrfFormField) && access >= AccessUser {
+		cloned.Set(csrfFormField, ctx.csrfToken(access))
+	}
+	w, err := ctx.httpRequest("POST", targetURL, cloned.Encode(),
+		"application/x-www-form-urlencoded", access)
 	if err != nil {
 		return nil, err
 	}
 	return w.Body.Bytes(), nil
 }
 
-// AuthPOSTForm sends HTTP POST form to the app with the specified authorization.
-func (ctx *Ctx) AuthPOSTForm(access AccessLevel, url string, form url.Values) ([]byte, error) {
-	w, err := ctx.httpRequest("POST", url, form.Encode(),
-		"application/x-www-form-urlencoded", access)
-	if err != nil {
-		return nil, err
+func (ctx *Ctx) csrfToken(access AccessLevel) string {
+	ctx.t.Helper()
+	r := ctx.newTestRequest(http.MethodGet, "/", "", access)
+	return generateCSRFToken(r.Context())
+}
+
+func (ctx *Ctx) newTestRequest(method, targetURL, body string, access AccessLevel) *http.Request {
+	ctx.t.Helper()
+	r, err := ctx.inst.NewRequest(method, targetURL, strings.NewReader(body))
+	require.NoError(ctx.t, err)
+	r.Header.Add("X-Appengine-User-IP", "127.0.0.1")
+	r = registerRequest(r, ctx)
+	r = r.WithContext(ctx.transformContext(r.Context()))
+	switch access {
+	case AccessAdmin:
+		aetest.Login(makeUser(AuthorizedAdmin), r)
+	case AccessUser:
+		aetest.Login(makeUser(AuthorizedUser), r)
 	}
-	return w.Body.Bytes(), nil
+	return r
 }
 
 // ContentType returns the response Content-Type header value.
@@ -403,22 +427,18 @@ func (ctx *Ctx) ContentType(url string) (string, error) {
 
 func (ctx *Ctx) httpRequest(method, url, body, contentType string,
 	access AccessLevel) (*httptest.ResponseRecorder, error) {
+	return ctx.httpRequestWithHeaders(method, url, body, contentType, access, nil)
+}
+
+func (ctx *Ctx) httpRequestWithHeaders(method, url, body, contentType string,
+	access AccessLevel, headers map[string]string) (*httptest.ResponseRecorder, error) {
 	ctx.t.Logf("%v: %v", method, url)
-	r, err := ctx.inst.NewRequest(method, url, strings.NewReader(body))
-	if err != nil {
-		ctx.t.Fatal(err)
-	}
-	r.Header.Add("X-Appengine-User-IP", "127.0.0.1")
+	r := ctx.newTestRequest(method, url, body, access)
 	if contentType != "" {
 		r.Header.Add("Content-Type", contentType)
 	}
-	r = registerRequest(r, ctx)
-	r = r.WithContext(ctx.transformContext(r.Context()))
-	switch access {
-	case AccessAdmin:
-		aetest.Login(makeUser(AuthorizedAdmin), r)
-	case AccessUser:
-		aetest.Login(makeUser(AuthorizedUser), r)
+	for k, v := range headers {
+		r.Header.Set(k, v)
 	}
 	w := httptest.NewRecorder()
 	http.DefaultServeMux.ServeHTTP(w, r)
@@ -882,4 +902,159 @@ func (ctx *Ctx) SetAIConfig(ns string, aiCfg *AIConfig) {
 		}
 		return contextWithConfig(ctx, &newCfg)
 	}
+}
+
+const aiBisectAgent = "bisect-agent"
+
+// startAIBisect returns the AI bisection job for the bug that the agent picks up:
+// the job that is created automatically, if any, or a job created manually on the bug page.
+func (ctx *Ctx) startAIBisect(extID string, typ ai.WorkflowType) *dashapi.AIJobPollResp {
+	ctx.t.Helper()
+	workflow := dashapi.AIWorkflow{Type: typ, Name: string(typ)}
+	// A workflow needs to be registered by an agent before jobs can be created for it,
+	// and the poll may create a job for the bug automatically.
+	if resp := ctx.pollAIJob(ctx.t, aiBisectAgent, workflow); resp.ID != "" {
+		bug, _, _ := ctx.loadBug(extID)
+		job, err := aidb.LoadJob(ctx.ctx, resp.ID)
+		require.NoError(ctx.t, err)
+		require.Equal(ctx.t, bug.keyHash(ctx.ctx), job.BugID.StringVal)
+		return resp
+	}
+	jobID := ctx.createAIJob(extID, workflow.Name, "")
+	resp := ctx.pollAIJob(ctx.t, aiBisectAgent, workflow)
+	require.Equal(ctx.t, jobID, resp.ID)
+	return resp
+}
+
+// finishAIJob reports outputs of the workflow (one of the ai.*Outputs structs) for the job.
+func (ctx *Ctx) finishAIJob(jobID string, outputs any) {
+	ctx.t.Helper()
+	require.NoError(ctx.t, ctx.agentClient.AIJobDone(&dashapi.AIJobDoneReq{
+		ID:      jobID,
+		Results: aiJobResults(outputs),
+	}))
+}
+
+// aiJobResults converts outputs of a workflow to the results map the same way syz-agent does it
+// (see convertToMap in pkg/aflow): the map has all fields of the struct, including the zero ones.
+func aiJobResults(outputs any) map[string]any {
+	res := make(map[string]any)
+	val := reflect.ValueOf(outputs)
+	for _, field := range reflect.VisibleFields(val.Type()) {
+		if !field.Anonymous {
+			res[field.Name] = val.FieldByIndex(field.Index).Interface()
+		}
+	}
+	return res
+}
+
+// The commit found by the syz-ci cause bisection in reportBugWithCIBisect.
+const ciBisectCommitHash = "36e65cb4a0448942ec316b2deb56fd04eadbbd55"
+
+// reportBugWithCIBisect reports a bug with a reproducer and completes a syz-ci cause bisection for it.
+// Returns the build the bug was found on and the external ID of the bug.
+func (ctx *Ctx) reportBugWithCIBisect() (*dashapi.Build, string) {
+	ctx.t.Helper()
+	build := testBuild(1)
+	require.NoError(ctx.t, ctx.aiClient.UploadBuild(build))
+	crash := testCrash(build, 1)
+	crash.ReproSyz = []byte("getpid()\n")
+	_, err := ctx.aiClient.ReportCrash(crash)
+	require.NoError(ctx.t, err)
+	extID := ctx.aiClient.pollEmailExtID()
+
+	ctx.advanceTime(24 * time.Hour)
+	pollResp := ctx.globalClient.pollJobs(build.Manager)
+	require.Equal(ctx.t, dashapi.JobBisectCause, pollResp.Type)
+	require.NoError(ctx.t, ctx.globalClient.JobDone(&dashapi.JobDoneReq{
+		ID:    pollResp.ID,
+		Build: *testBuild(2),
+		Log:   []byte("ci bisect log"),
+		Commits: []dashapi.Commit{{
+			Hash:       ciBisectCommitHash,
+			Title:      "kernel: ci bisected commit",
+			Author:     "ci-author@kernel.org",
+			AuthorName: "CI Author",
+			Date:       time.Date(2000, 2, 1, 4, 5, 6, 0, time.UTC),
+		}},
+	}))
+	ctx.pollEmailBug() // consume the email about the syz-ci bisection
+	return build, extID
+}
+
+// runAIBisectCause completes an AI cause bisection job for the bug with the commits as the result
+// (no commits means that the job did not determine anything). Returns the link to the job page.
+func (ctx *Ctx) runAIBisectCause(extID string, commits ...ai.Commit) string {
+	ctx.t.Helper()
+	resp := ctx.startAIBisect(extID, ai.WorkflowBisectCause)
+	ctx.finishAIJob(resp.ID, ai.BisectCauseOutputs{BisectOutputs: ai.BisectOutputs{
+		KernelCommit:    resp.Args["KernelCommit"].(string),
+		Commits:         commits,
+		BisectReasoning: "Analysis.",
+	}})
+	return fmt.Sprintf("/ai_job?id=%v", resp.ID)
+}
+
+// checkBisectStatus checks the cause and fix bisection statuses that the main page of the namespace
+// shows for its only bug.
+func (ctx *Ctx) checkBisectStatus(ns, cause, fix string) {
+	ctx.t.Helper()
+	page, err := ctx.AuthGET(AccessAdmin, "/"+ns)
+	require.NoError(ctx.t, err)
+	assert.Regexp(ctx.t, `<td class="bisect_status">`+cause+`</td>\s*<td class="bisect_status">`+fix+`</td>`,
+		string(page))
+}
+
+// syncAIPatch syncs AI patches with the AI database and returns the resulting state for the bug.
+func (ctx *Ctx) syncAIPatch(extID string) BugAIPatch {
+	ctx.t.Helper()
+	_, err := ctx.GET("/cron/ai_patch_sync")
+	require.NoError(ctx.t, err)
+	bug, _, _ := ctx.loadBug(extID)
+	return bug.AIPatch
+}
+
+func (ctx *Ctx) commentOnAIPatch(patchExtID, commentExtID string, ownEmail bool) {
+	ctx.t.Helper()
+	resp, err := ctx.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+		Source:       dashapi.AIJobSourceLore,
+		RootExtID:    patchExtID,
+		MessageExtID: commentExtID,
+		Author:       "someone@test.com",
+		OwnEmail:     ownEmail,
+		Comment:      &dashapi.CommentCommand{Body: "A comment"},
+	})
+	require.NoError(ctx.t, err)
+	require.Empty(ctx.t, resp.Error)
+}
+
+// holdAIPatch sends #syz hold (or #syz unhold) in reply to the patch.
+func (ctx *Ctx) holdAIPatch(patchExtID, commandExtID string, hold bool) {
+	ctx.t.Helper()
+	req := &dashapi.SendExternalCommandReq{
+		Source:       dashapi.AIJobSourceLore,
+		RootExtID:    patchExtID,
+		MessageExtID: commandExtID,
+		Author:       "someone@test.com",
+	}
+	if hold {
+		req.Hold = &dashapi.HoldCommand{}
+	} else {
+		req.Unhold = &dashapi.UnholdCommand{}
+	}
+	resp, err := ctx.globalClient.AIReportCommand(req)
+	require.NoError(ctx.t, err)
+	require.Empty(ctx.t, resp.Error)
+}
+
+func (ctx *Ctx) rejectAIPatch(patchExtID string) {
+	ctx.t.Helper()
+	resp, err := ctx.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+		Source:    dashapi.AIJobSourceLore,
+		RootExtID: patchExtID,
+		Author:    "someone@test.com",
+		Reject:    &dashapi.RejectCommand{},
+	})
+	require.NoError(ctx.t, err)
+	require.Empty(ctx.t, resp.Error)
 }

@@ -67,6 +67,7 @@ import (
 
 	"github.com/google/syzkaller/dashboard/dashapi"
 	"github.com/google/syzkaller/pkg/asset"
+	"github.com/google/syzkaller/pkg/asset/storage"
 	"github.com/google/syzkaller/pkg/config"
 	"github.com/google/syzkaller/pkg/log"
 	"github.com/google/syzkaller/pkg/mgrconfig"
@@ -82,7 +83,9 @@ var (
 	flagManagers   = flag.Bool("managers", true, "start managers (for testing)")
 	flagDebug      = flag.Bool("debug", false, "debug mode (for testing)")
 	// nolint: lll
-	flagExitOnUpgrade = flag.Bool("exit-on-upgrade", false, "exit after a syz-ci upgrade is applied; otherwise syz-ci restarts")
+	flagExitOnUpgrade   = flag.Bool("exit-on-upgrade", false, "exit after a syz-ci upgrade is applied; otherwise syz-ci restarts")
+	flagUnsafeNoSandbox = flag.Bool("unsafe-no-sandbox", false,
+		"allow running with command sandboxing disabled (not root or SYZ_DISABLE_SANDBOXING=yes)")
 )
 
 type Config struct {
@@ -200,7 +203,13 @@ type ManagerConfig struct {
 	Linker       string `json:"linker"`
 	Ccache       string `json:"ccache"`
 	Userspace    string `json:"userspace"`
-	KernelConfig string `json:"kernel_config"`
+	// Optional VM image used to build the kernel, needed for some cross-compilation targets.
+	KernelBuilderImage string `json:"kernel_builder_image"`
+	// Extra KEY=VALUE environment variables passed to the kernel build (optional).
+	// Kernel builds run in a sandbox with a cleared environment, so variables
+	// from the syz-ci environment are not passed to them otherwise.
+	KernelBuildEnv []string `json:"kernel_build_env"`
+	KernelConfig   string   `json:"kernel_config"`
 	// KernelSrcSuffix adds a suffix to the kernel_src manager config. This is needed for cases where
 	// the kernel source root as reported in the coverage UI is a subdirectory of the VCS root.
 	KernelSrcSuffix string `json:"kernel_src_suffix"`
@@ -257,6 +266,15 @@ func (m *ManagerJobs) Filter(filter *ManagerJobs) *ManagerJobs {
 
 func main() {
 	flag.Parse()
+	// A broken sandbox is always fatal: all sandboxed commands would fail later anyway.
+	if err := osutil.CheckSandbox(); errors.Is(err, osutil.ErrSandboxDisabled) {
+		if !*flagUnsafeNoSandbox {
+			log.Fatalf("%v, pass -unsafe-no-sandbox to run without it", err)
+		}
+		log.Logf(0, "running builds and git commands without sandboxing: %v", err)
+	} else if err != nil {
+		log.Fatalf("sandbox check failed: %v", err)
+	}
 	log.EnableLogCaching(1000, 1<<20)
 	cfg, err := loadConfig(*flagConfig)
 	if err != nil {
@@ -304,7 +322,7 @@ func main() {
 	ctx, stop := context.WithCancel(context.Background())
 	var managers []*Manager
 	for _, mgrcfg := range cfg.Managers {
-		mgr, err := createManager(cfg, mgrcfg, *flagDebug)
+		mgr, err := createManager(osutil.Abs(filepath.Join("managers", mgrcfg.Name)), cfg, mgrcfg, *flagDebug)
 		if err != nil {
 			log.Errorf("failed to create manager %v: %v", mgrcfg.Name, err)
 			continue
@@ -344,8 +362,7 @@ func main() {
 		}
 	})
 
-	wg.Add(1)
-	go deprecateAssets(ctx, cfg, &wg)
+	wg.Go(func() { deprecateAssets(ctx, cfg) })
 
 	select {
 	case <-shutdownPending:
@@ -363,8 +380,7 @@ func main() {
 	}
 }
 
-func deprecateAssets(ctx context.Context, cfg *Config, wg *sync.WaitGroup) {
-	defer wg.Done()
+func deprecateAssets(ctx context.Context, cfg *Config) {
 	if cfg.DashboardAddr == "" || cfg.AssetStorage.IsEmpty() ||
 		!cfg.AssetStorage.DoDeprecation {
 		return
@@ -374,7 +390,7 @@ func deprecateAssets(ctx context.Context, cfg *Config, wg *sync.WaitGroup) {
 		log.Fatalf("failed to create dashapi during asset deprecation: %v", err)
 		return
 	}
-	storage, err := asset.StorageFromConfig(cfg.AssetStorage, dash)
+	assetStorage, err := storage.StorageFromConfig(cfg.AssetStorage, dash)
 	if err != nil {
 		log.Errorf("failed to create asset storage during asset deprecation: %v", err)
 		return
@@ -388,7 +404,7 @@ loop:
 		case <-time.After(sleepDuration):
 		}
 		log.Logf(1, "start asset deprecation")
-		stats, err := storage.DeprecateAssets()
+		stats, err := assetStorage.DeprecateAssets()
 		if err != nil {
 			log.Errorf("asset deprecation failed: %v", err)
 		}
@@ -427,6 +443,7 @@ func uploadSyzkallerBuildError(cfg *Config, commit *vcs.Commit, compilerID strin
 				CompilerID:          compilerID,
 				KernelRepo:          cfg.SyzkallerRepo,
 				KernelBranch:        cfg.SyzkallerBranch,
+				BuildEnv:            extractBuildEnv(managercfg),
 			},
 			Crash: dashapi.Crash{
 				Title: title,
@@ -521,6 +538,7 @@ func loadManagerConfig(cfg *Config, mgr *ManagerConfig) error {
 	// Note: we don't change Compiler/Ccache because it may be just "gcc" referring
 	// to the system binary, or pkg/build/netbsd.go uses "g++" and "clang++" as special marks.
 	mgr.Userspace = osutil.Abs(mgr.Userspace)
+	mgr.KernelBuilderImage = osutil.Abs(mgr.KernelBuilderImage)
 	mgr.KernelConfig = osutil.Abs(mgr.KernelConfig)
 	mgr.KernelBaselineConfig = osutil.Abs(mgr.KernelBaselineConfig)
 	mgr.KernelCmdline = osutil.Abs(mgr.KernelCmdline)
@@ -542,6 +560,21 @@ func loadManagerConfig(cfg *Config, mgr *ManagerConfig) error {
 		}
 	}
 	return nil
+}
+
+func extractBuildEnv(managercfg *mgrconfig.Config) dashapi.BuildEnv {
+	var vm struct {
+		MachineType string `json:"machine_type"`
+		QemuArgs    string `json:"qemu_args"`
+	}
+	if len(managercfg.VM) != 0 {
+		_ = json.Unmarshal(managercfg.VM, &vm)
+	}
+	return dashapi.BuildEnv{
+		VMType:      managercfg.Type,
+		MachineType: vm.MachineType,
+		QemuArgs:    vm.QemuArgs,
+	}
 }
 
 func inferBaselineConfig(kernelConfig string) string {

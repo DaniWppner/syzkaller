@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -64,17 +65,17 @@ type Bug struct {
 }
 
 func Run(ctx context.Context, baseCfg, newCfg *mgrconfig.Config, cfg Config) error {
-	if cfg.PatchedOnly == nil {
-		return fmt.Errorf("you must set up a patched only channel")
-	}
 	base, err := setup("base", baseCfg, cfg.Debug)
 	if err != nil {
 		return err
 	}
+	// The Loop() methods return only after all VM instances are closed, so it's safe to close the pools here.
+	defer base.close()
 	new, err := setup("new", newCfg, cfg.Debug)
 	if err != nil {
 		return err
 	}
+	defer new.close()
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		info, err := manager.LoadSeeds(newCfg, true)
@@ -161,7 +162,10 @@ const (
 
 func (dc *diffContext) Loop(ctx context.Context) error {
 	g, groupCtx := errgroup.WithContext(ctx)
-	reproLoop := manager.NewReproLoop(dc, dc.new.Pool().Total()-dc.new.Config().FuzzingVMs, false)
+	var reproLoop *manager.ReproLoop
+	if dc.reproduce() {
+		reproLoop = manager.NewReproLoop(dc, dc.new.Pool().Total()-dc.new.Config().FuzzingVMs, false)
+	}
 	if dc.http != nil {
 		dc.http.ReproLoop = reproLoop
 		g.Go(func() error {
@@ -169,18 +173,22 @@ func (dc *diffContext) Loop(ctx context.Context) error {
 		})
 	}
 
-	g.Go(func() error {
-		select {
-		case <-groupCtx.Done():
+	if reproLoop != nil {
+		g.Go(func() error {
+			select {
+			case <-groupCtx.Done():
+				return nil
+			case <-dc.waitCorpusTriage(groupCtx, corpusTriageToRepro):
+			case <-dc.cfg.TriageDeadline():
+				log.Logf(0, "timed out waiting for corpus triage")
+			}
+			log.Logf(0, "starting bug reproductions")
+			reproLoop.Loop(groupCtx)
 			return nil
-		case <-dc.waitCorpusTriage(groupCtx, corpusTriageToRepro):
-		case <-dc.cfg.TriageDeadline():
-			log.Logf(0, "timed out waiting for coprus triage")
-		}
-		log.Logf(0, "starting bug reproductions")
-		reproLoop.Loop(groupCtx)
-		return nil
-	})
+		})
+	} else {
+		log.Logf(0, "bug reproduction is disabled")
+	}
 
 	g.Go(func() error { return dc.monitorPatchedCoverage(groupCtx) })
 	g.Go(func() error { return dc.base.Loop(groupCtx) })
@@ -188,18 +196,14 @@ func (dc *diffContext) Loop(ctx context.Context) error {
 
 	runner := dc.cfg.runner
 	statTimer := time.NewTicker(5 * time.Minute)
+	defer statTimer.Stop()
 loop:
 	for {
 		select {
 		case <-groupCtx.Done():
 			break loop
 		case <-statTimer.C:
-			vals := make(map[string]int)
-			for _, stat := range stat.Collect(stat.All) {
-				vals[stat.Name] = stat.V
-			}
-			data, _ := json.MarshalIndent(vals, "", "  ")
-			log.Logf(0, "STAT %s", data)
+			logStats()
 		case rep := <-dc.base.Crashes():
 			log.Logf(1, "base crash: %v", rep.Title)
 			dc.reportBaseCrash(groupCtx, rep)
@@ -234,7 +238,7 @@ loop:
 			need := !ignore && dc.NeedRepro(crash)
 			log.Logf(0, "patched crashed: %v [need repro = %v]",
 				rep.Title, need)
-			dc.store.PatchedCrashed(rep.Title, rep.Report, rep.Output)
+			dc.store.PatchedCrashed(rep)
 			if need {
 				dc.store.UpdateStatus(rep.Title, manager.DiffBugStatusVerifying)
 				reproLoop.Enqueue(crash)
@@ -243,7 +247,18 @@ loop:
 			}
 		}
 	}
-	return g.Wait()
+	err := g.Wait()
+	logStats()
+	return err
+}
+
+func logStats() {
+	vals := make(map[string]int)
+	for _, stat := range stat.Collect(stat.All) {
+		vals[stat.Name] = stat.V
+	}
+	data, _ := json.MarshalIndent(vals, "", "  ")
+	log.Logf(0, "STAT %s", data)
 }
 
 func (dc *diffContext) handleReproResult(ctx context.Context, ret reproRunnerResult, reproLoop *manager.ReproLoop) {
@@ -258,12 +273,14 @@ func (dc *diffContext) handleReproResult(ctx context.Context, ret reproRunnerRes
 			ret.reproReport.Title)
 	} else if ret.crashReport == nil {
 		dc.store.BaseNotCrashed(ret.reproReport.Title)
-		select {
-		case <-ctx.Done():
-		case dc.patchedOnly <- &Bug{
-			Report: ret.reproReport,
-			Repro:  ret.repro,
-		}:
+		if dc.patchedOnly != nil {
+			select {
+			case <-ctx.Done():
+			case dc.patchedOnly <- &Bug{
+				Report: ret.reproReport,
+				Repro:  ret.repro,
+			}:
+			}
 		}
 		// Now that we know this bug only affects the patch kernel, we can spend more time
 		// generating a minimalistic repro and a C repro.
@@ -350,11 +367,17 @@ func (dc *diffContext) monitorPatchedCoverage(ctx context.Context) error {
 	}
 
 	// By this moment, we must have coverage filters already filled out.
+	// Note that we must not rely on the order of the areas: apart from the ones set up by
+	// PatchFocusAreas(), the caller may have configured its own ones (e.g. ai_focus).
+	// The only unnamed area is "everything else", so it's not of interest.
 	focusPCs := 0
-	// The last one is "everything else", so it's not of interest.
-	coverFilters := dc.new.CoverFilters()
-	for i := range len(coverFilters.Areas) - 1 {
-		focusPCs += len(coverFilters.Areas[i].CoverPCs)
+	focusAreas := map[string]struct{}{}
+	for _, area := range dc.new.CoverFilters().Areas {
+		if area.Name == "" {
+			continue
+		}
+		focusAreas[area.Name] = struct{}{}
+		focusPCs += len(area.CoverPCs)
 	}
 	if focusPCs == 0 {
 		// No areas were configured.
@@ -368,10 +391,17 @@ func (dc *diffContext) monitorPatchedCoverage(ctx context.Context) error {
 	case <-ctx.Done():
 		return nil
 	}
-	focusAreaStats := dc.new.ProgsPerArea()
-	if focusAreaStats[symbolsArea]+focusAreaStats[filesArea]+focusAreaStats[includesArea] > 0 {
-		log.Logf(0, "fuzzer has reached the modified code (%d + %d + %d), continuing fuzzing",
-			focusAreaStats[symbolsArea], focusAreaStats[filesArea], focusAreaStats[includesArea])
+	var reached []string
+	for name, progs := range dc.new.ProgsPerArea() {
+		if _, ok := focusAreas[name]; !ok || progs == 0 {
+			continue
+		}
+		reached = append(reached, fmt.Sprintf("%s: %d", name, progs))
+	}
+	if len(reached) > 0 {
+		slices.Sort(reached)
+		log.Logf(0, "fuzzer has reached the focused areas (%s), continuing fuzzing",
+			strings.Join(reached, ", "))
 		return nil
 	}
 	log.Logf(0, "fuzzer has not reached the modified code in %s, aborting",
@@ -381,6 +411,12 @@ func (dc *diffContext) monitorPatchedCoverage(ctx context.Context) error {
 
 // TODO: instead of this limit, consider expotentially growing delays between reproduction attempts.
 const maxReproAttempts = 6
+
+// reproduce returns whether the patched kernel crashes are to be reproduced.
+// If not, the crashes are still recorded, but they are not verified on the base kernel.
+func (dc *diffContext) reproduce() bool {
+	return dc.new.Config().Reproduce
+}
 
 func needReproForTitle(title string) bool {
 	if strings.Contains(title, "no output") ||
@@ -405,6 +441,9 @@ func (dc *diffContext) shouldIgnore(crash *manager.Crash) bool {
 // only consult the in-memory state. The expensive checks are done in shouldIgnore()
 // once, at the moment the crash is first seen.
 func (dc *diffContext) NeedRepro(crash *manager.Crash) bool {
+	if !dc.reproduce() {
+		return false
+	}
 	if crash.FullRepro {
 		return true
 	}

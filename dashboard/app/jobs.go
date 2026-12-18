@@ -22,7 +22,6 @@ import (
 	"github.com/google/syzkaller/pkg/vcs"
 	db "google.golang.org/appengine/v2/datastore"
 	"google.golang.org/appengine/v2/log"
-	"google.golang.org/appengine/v2/user"
 )
 
 type bugItem struct {
@@ -51,6 +50,7 @@ type testReqArgs struct {
 // Returns nil if job added successfully.
 // If the arguments are invalid, the error is of type *BadTestRequest.
 // If the request was denied, the error is of type *TestRequestDenied.
+// If patch testing is silently disabled, the error is of type *TestCommandDisabledError.
 // All other errors correspond to internal processing problems.
 func handleTestRequest(ctx context.Context, args *testReqArgs) error {
 	log.Infof(ctx, "test request: bug=%s user=%q extID=%q patch=%v, repo=%q branch=%q",
@@ -135,11 +135,8 @@ func saveTestJobPayloads(ctx context.Context, ns string, args *testJobArgs) (
 
 func addTestJob(ctx context.Context, args *testJobArgs) (*Job, *db.Key, error) {
 	now := timeNow(ctx)
-	if err := patchTestJobArgs(ctx, args); err != nil {
+	if err := prepareTestJobArgs(ctx, args); err != nil {
 		return nil, nil, err
-	}
-	if reason := checkTestJob(args); reason != "" {
-		return nil, nil, &BadTestRequestError{reason}
 	}
 	targetMgr := args.manager
 	if targetMgr == "" {
@@ -147,7 +144,7 @@ func addTestJob(ctx context.Context, args *testJobArgs) (*Job, *db.Key, error) {
 	}
 	manager, mgrConfig := activeManager(ctx, targetMgr, args.bug.Namespace)
 	if mgrConfig != nil && mgrConfig.RestrictedTestingRepo != "" &&
-		args.repo != mgrConfig.RestrictedTestingRepo {
+		!vcs.SameRepo(args.repo, mgrConfig.RestrictedTestingRepo) {
 		return nil, nil, &BadTestRequestError{mgrConfig.RestrictedTestingReason}
 	}
 	patchID, reproCID, configRef, err := saveTestJobPayloads(ctx, args.bug.Namespace, args)
@@ -247,6 +244,26 @@ func saveJob(ctx context.Context, job *Job, bugKey *db.Key) (*db.Key, error) {
 		CrashReference{CrashReferenceJob, extJobID(jobKey), timeNow(ctx)})
 }
 
+// prepareTestJobArgs verifies that the test job may be created and fills in the missing arguments.
+func prepareTestJobArgs(ctx context.Context, args *testJobArgs) error {
+	if args.bugReporting != nil {
+		// Only user-initiated requests have a bug reporting.
+		// Internally generated jobs (e.g. repro retesting) must not be affected.
+		// Note: the email handler also checks it earlier to give the relevant reply
+		// to malformed commands, but this place covers all request sources.
+		if err := checkTestCommandEnabled(ctx, args.bug, args.bugReporting); err != nil {
+			return err
+		}
+	}
+	if err := patchTestJobArgs(ctx, args); err != nil {
+		return err
+	}
+	if reason := checkTestJob(args); reason != "" {
+		return &BadTestRequestError{reason}
+	}
+	return nil
+}
+
 func patchTestJobArgs(ctx context.Context, args *testJobArgs) error {
 	if args.branch == "" && args.repo == "" {
 		// If no arguments were passed, we need to auto-guess them.
@@ -281,7 +298,7 @@ func checkTestJob(args *testJobArgs) string {
 		return "cannot test both patch and C reproducer"
 	case len(args.reproC) == 0 && needRepro && crash.ReproC == 0 && crash.ReproSyz == 0:
 		return "This crash does not have a reproducer. I cannot test it."
-	case !vcs.CheckRepoAddress(args.repo):
+	case !vcs.CheckRemoteRepoAddress(args.repo):
 		return fmt.Sprintf("%q does not look like a valid git repo address.", args.repo)
 	case !vcs.CheckBranch(args.branch) && !vcs.CheckCommitHash(args.branch):
 		return fmt.Sprintf("%q does not look like a valid git branch or commit.", args.branch)
@@ -298,7 +315,7 @@ func checkTestJob(args *testJobArgs) string {
 
 // Mark bisection job as invalid and, if restart=true, reset bisection state of the related bug.
 func invalidateBisection(ctx context.Context, jobKey *db.Key, restart bool) error {
-	u := user.Current(ctx)
+	u := currentUser(ctx)
 	tx := func(ctx context.Context) error {
 		job := new(Job)
 		if err := db.Get(ctx, jobKey, job); err != nil {
@@ -356,6 +373,29 @@ type TestRequestDeniedError struct {
 
 func (e *TestRequestDeniedError) Error() string {
 	return e.message
+}
+
+// TestCommandDisabledError is returned when user-initiated patch testing is silently disabled.
+type TestCommandDisabledError struct{}
+
+func (e *TestCommandDisabledError) Error() string {
+	return "patch testing is disabled"
+}
+
+// checkTestCommandEnabled returns an error if user-initiated patch testing is disabled for the bug reporting.
+// If the config specifies a message, the error is of type *BadTestRequestError (the message is to be
+// shown to the user), otherwise it's of type *TestCommandDisabledError (the request is to be silently ignored).
+func checkTestCommandEnabled(ctx context.Context, bug *Bug, bugReporting *BugReporting) error {
+	disabled := getNsConfig(ctx, bug.Namespace).testCommandDisabled(bugReporting.Name)
+	if disabled == nil {
+		return nil
+	}
+	log.Infof(ctx, "%v: patch testing is disabled for %v, the request is rejected",
+		bug.displayTitle(), bugReporting.Name)
+	if disabled.Message != "" {
+		return &BadTestRequestError{disabled.Message}
+	}
+	return &TestCommandDisabledError{}
 }
 
 // pollPendingJobs returns the next job to execute for the provided list of managers.
@@ -978,7 +1018,7 @@ func isRetestReproJob(job *Job, build *Build) bool {
 	return (job.Type == JobTestPatch || job.Type == JobBisectFix) &&
 		job.Patch == 0 &&
 		job.CandidateReproC == 0 &&
-		job.KernelRepo == build.KernelRepo &&
+		vcs.SameRepo(job.KernelRepo, build.KernelRepo) &&
 		job.KernelBranch == build.KernelBranch
 }
 
@@ -1168,11 +1208,11 @@ func doneJob(ctx context.Context, req *dashapi.JobDoneReq) error {
 	if err = runInTransaction(ctx, tx, &db.TransactionOptions{XG: true}); err != nil {
 		return err
 	}
-	reportCandidateReproCrash(ctx, job, req)
+	reportCandidateReproCrash(ctx, job, jobKey, req)
 	return postJob(ctx, jobKey, job)
 }
 
-func reportCandidateReproCrash(ctx context.Context, job *Job, req *dashapi.JobDoneReq) {
+func reportCandidateReproCrash(ctx context.Context, job *Job, jobKey *db.Key, req *dashapi.JobDoneReq) {
 	if job.Type != JobTestPatch || job.CandidateReproC == 0 || req.CrashTitle == "" ||
 		len(req.Error) > 0 || req.Build.ID == "" {
 		return
@@ -1186,12 +1226,28 @@ func reportCandidateReproCrash(ctx context.Context, job *Job, req *dashapi.JobDo
 		return
 	}
 	crashReq := &dashapi.Crash{
-		BuildID:   req.Build.ID,
-		Title:     req.CrashTitle,
-		AltTitles: req.CrashAltTitles,
-		Log:       req.CrashLog,
-		Report:    req.CrashReport,
-		ReproC:    reproC,
+		BuildID:     req.Build.ID,
+		Title:       req.CrashTitle,
+		AltTitles:   req.CrashAltTitles,
+		Log:         req.CrashLog,
+		Report:      req.CrashReport,
+		ReproC:      reproC,
+		Recipients:  req.CrashRecipients,
+		GuiltyFiles: req.CrashGuiltyFiles,
+		Corrupted:   req.CrashCorrupted,
+		Suppressed:  req.CrashSuppressed,
+	}
+	// Backwards-compatible fallback for older syz-ci binaries that do not send CrashRecipients.
+	if len(crashReq.Recipients) == 0 && len(crashReq.GuiltyFiles) == 0 {
+		if bugTitle, _, _ := splitDisplayTitle(job.BugTitle); req.CrashTitle == bugTitle {
+			parent := new(Crash)
+			if err := db.Get(ctx, db.NewKey(ctx, "Crash", "", job.CrashID, jobKey.Parent()), parent); err != nil {
+				log.Errorf(ctx, "job %v: failed to get crash: %v", req.ID, err)
+				return
+			}
+			crashReq.Maintainers = parent.Maintainers
+			crashReq.GuiltyFiles = parent.ReportElements.GuiltyFiles
+		}
 	}
 	if _, err := reportCrash(ctx, build, crashReq); err != nil {
 		log.Errorf(ctx, "job %v: failed to report candidate repro crash: %v", req.ID, err)
@@ -1606,8 +1662,7 @@ func activeManager(ctx context.Context, manager, ns string) (string, *ConfigMana
 	nsConfig := getNsConfig(ctx, ns)
 	if mgr, ok := nsConfig.Managers[manager]; ok {
 		if mgr.Decommissioned {
-			newMgr := nsConfig.Managers[mgr.DelegatedTo]
-			return mgr.DelegatedTo, &newMgr
+			return mgr.DelegatedTo, new(nsConfig.Managers[mgr.DelegatedTo])
 		}
 		return manager, &mgr
 	}

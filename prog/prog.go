@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/syzkaller/pkg/hash"
+	"github.com/google/uuid"
 )
 
 type Prog struct {
@@ -19,8 +20,55 @@ type Prog struct {
 	Calls    []*Call
 	Comments []string
 
+	// Lineage of the program within the current fuzzing campaign.
+	// UUID identifies the program. Parents[0] is the program it was derived from,
+	// Parents[1:] are donors whose calls were included into it.
+	// LastSteps are the operations that produced it from Parents[0].
+	// Deserialized and generated programs have a new UUID and no Parents or LastSteps.
+	UUID      uuid.UUID
+	Parents   []uuid.UUID
+	LastSteps []LineageOp
+
 	// Was deserialized using Unsafe mode, so can do unsafe things.
 	isUnsafe bool
+}
+
+// LineageOp is an operation recorded in Prog.LastSteps.
+type LineageOp int
+
+const (
+	LineageInvalid LineageOp = iota
+	LineageSquash
+	LineageSplice
+	LineageInsertCall
+	LineageMutateArg
+	LineageRemoveCall
+	LineageHint
+	LineageFaultInjection
+	LineageMinimize
+	LineageCollideDoubleExec
+	LineageCollideDupCall
+	LineageCollideAsync
+	LineageCollideRerun
+)
+
+// DeriveLineage starts a new batch: p gets a fresh identity derived from parent.
+func (p *Prog) DeriveLineage(parent uuid.UUID, steps ...LineageOp) {
+	if parent == uuid.Nil {
+		panic("lineage parent without UUID")
+	}
+	p.UUID = uuid.New()
+	p.Parents = []uuid.UUID{parent}
+	p.LastSteps = slices.Clone(steps)
+}
+
+func (p *Prog) addLineageDonor(donor uuid.UUID) {
+	if donor == uuid.Nil {
+		panic("lineage donor without UUID")
+	}
+	if !slices.Contains(p.Parents, donor) {
+		p.Parents = append(p.Parents, donor)
+	}
 }
 
 const ExtraCallName = ".extra"
@@ -628,11 +676,7 @@ func (p *Prog) sanitize(fix bool) error {
 // ForeachProp executes f for each property.
 // TODO: This method might be more generic - it can be applied to any struct.
 func (props *CallProps) ForeachProp(f func(fieldName, key string, value reflect.Value)) {
-	valueObj := reflect.ValueOf(props).Elem()
-	typeObj := valueObj.Type()
-	for i := range valueObj.NumField() {
-		fieldValue := valueObj.Field(i)
-		fieldType := typeObj.Field(i)
+	for fieldType, fieldValue := range reflect.ValueOf(props).Elem().Fields() {
 		f(fieldType.Name, fieldType.Tag.Get("key"), fieldValue)
 	}
 }

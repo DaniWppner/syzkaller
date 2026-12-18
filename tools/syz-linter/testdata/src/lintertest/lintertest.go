@@ -8,7 +8,9 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -255,10 +257,54 @@ func whileStyleLoops() {
 func mapKeysExtraction() {
 	m := make(map[string]int)
 	var keys []string
-	for k := range m { // want "Use maps.Keys and slices.Sort instead of a manual loop"
+	for k := range m { // want "Use slices.Sorted\\(maps.Keys\\(\\.\\.\\.\\)\\) instead of a manual loop"
 		keys = append(keys, k)
 	}
 	sort.Strings(keys) // want "Use slices.Sort instead of sort.Strings"
+}
+
+func slicesCollectAndSort() {
+	m := make(map[string]int)
+	keys := slices.Collect(maps.Keys(m)) // want "Use slices.Sorted instead of slices.Collect and slices.Sort"
+	slices.Sort(keys)
+	_ = keys
+
+	type S struct{ Keys []string }
+	var s S
+	s.Keys = slices.Collect(maps.Keys(m)) // want "Use slices.Sorted instead of slices.Collect and slices.Sort"
+	slices.Sort(s.Keys)
+
+	// Negative case: not sorted immediately.
+	unsorted := slices.Collect(maps.Keys(m))
+	_ = unsorted
+}
+
+func newExprInit() {
+	orig := &Foo{}
+	copied := new(Foo) // want "Use new\\(expr\\) instead of new\\(T\\) followed by assignment"
+	*copied = *orig
+	_ = copied
+
+	n := new(int) // want "Use new\\(expr\\) instead of new\\(T\\) followed by assignment"
+	*n = 42
+	_ = n
+
+	// Negative cases: type mismatch (untyped constant or interface), self-reference, or already new(expr).
+	u := new(uint64)
+	*u = 42
+	_ = u
+
+	a := new(any)
+	*a = 42
+	_ = a
+
+	type Node struct{ Self *Node }
+	node := new(Node)
+	*node = Node{Self: node}
+	_ = node
+
+	ok := new(*orig)
+	_ = ok
 }
 
 func mapKeysExtractionNoSort() {
@@ -343,4 +389,31 @@ func testStructLayout() {
 		B: 2,
 		C: 3,
 	}
+}
+
+func testMultilineStrings() {
+	_ = "first line\n" + // want "Use raw string literals \\(`\\.\\.\\.`\\) for multi-line strings instead of concatenation"
+		"second line\n"
+	_ = `first line
+second line
+`
+	// Wrapped single-line strings or strings starting with \n are OK.
+	_ = "a long single line string wrapped across two lines " +
+		"without internal newlines\n"
+	_ = "a long single line string wrapped across two lines " +
+		"with a trailing newline parameter\n%s"
+	_ = "\n" +
+		"first line\n" +
+		"second line\n"
+	// Concatenation with non-literal expressions is OK.
+	v := "var"
+	_ = "first line\n" +
+		v +
+		"second line\n" +
+		"third line\n"
+	// Non-printable escapes or backticks are OK.
+	_ = "first line\r\n" +
+		"second line\r\n"
+	_ = "first `line`\n" +
+		"second line\n"
 }

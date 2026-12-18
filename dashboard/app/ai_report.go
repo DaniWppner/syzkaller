@@ -23,6 +23,27 @@ import (
 const SourceWebUI = "web ui"
 
 func apiAIReportCommand(ctx context.Context, req *dashapi.SendExternalCommandReq) (any, error) {
+	var handler func(context.Context, *dashapi.SendExternalCommandReq) (*dashapi.SendExternalCommandResp, error)
+	var allowOwnEmail bool
+	switch {
+	case req.Upstream != nil:
+		handler = handleUpstreamCommand
+	case req.Reject != nil:
+		handler = handleRejectCommand
+	case req.Unreject != nil:
+		handler = handleUnrejectCommand
+	case req.Hold != nil || req.Unhold != nil:
+		handler = handleHoldCommand
+	case req.Comment != nil:
+		handler = handleCommentCommand
+		allowOwnEmail = true
+	default:
+		return nil, fmt.Errorf("unknown command")
+	}
+	if req.OwnEmail && !allowOwnEmail {
+		return nil, fmt.Errorf("%w: commands from own email are not allowed", ErrClientBadRequest)
+	}
+
 	if req.Source != "" && req.MessageExtID != "" {
 		processed, err := aidb.IsCommandProcessed(ctx, string(req.Source), req.MessageExtID)
 		if err != nil {
@@ -33,19 +54,7 @@ func apiAIReportCommand(ctx context.Context, req *dashapi.SendExternalCommandReq
 		}
 	}
 
-	var resp *dashapi.SendExternalCommandResp
-	var err error
-	if req.Upstream != nil {
-		resp, err = handleUpstreamCommand(ctx, req)
-	} else if req.Reject != nil {
-		resp, err = handleRejectCommand(ctx, req)
-	} else if req.Unreject != nil {
-		resp, err = handleUnrejectCommand(ctx, req)
-	} else if req.Comment != nil {
-		resp, err = handleCommentCommand(ctx, req)
-	} else {
-		return nil, fmt.Errorf("unknown command")
-	}
+	resp, err := handler(ctx, req)
 
 	if err != nil {
 		if errors.Is(err, dashapi.ErrReportNotFound) {
@@ -96,8 +105,23 @@ func checkActionAuthorized(ctx context.Context, job *aidb.Job, req *dashapi.Send
 	}
 }
 
+func filterOwnEmails(ctx context.Context, emails []string) []string {
+	own := make(map[string]bool)
+	for _, addr := range ownEmails(ctx) {
+		own[email.CanonicalEmail(addr)] = true
+	}
+	// Use CanonicalEmail so syzbot+<extid>@... addresses are also matched.
+	res := slices.DeleteFunc(slices.Clone(emails), func(addr string) bool {
+		return own[email.CanonicalEmail(addr)]
+	})
+	if len(res) == 0 {
+		return nil
+	}
+	return res
+}
+
 func filterStageEmails(nsCfg *Config, emails []string) []string {
-	if nsCfg.AI == nil {
+	if nsCfg == nil || nsCfg.AI == nil {
 		return emails
 	}
 	var stageEmails []string
@@ -106,7 +130,7 @@ func filterStageEmails(nsCfg *Config, emails []string) []string {
 			stageEmails = append(stageEmails, stage.MailingList)
 		}
 	}
-	return email.SubtractEmailLists(emails, stageEmails)
+	return email.SubtractEmails(emails, stageEmails)
 }
 
 func processUpstreamSubcommand(ctx context.Context, job *aidb.Job,
@@ -116,6 +140,11 @@ func processUpstreamSubcommand(ctx context.Context, job *aidb.Job,
 	}
 	if err := checkJobUpstreamable(job); err != nil {
 		return err
+	}
+	// checkJobUpstreamable only catches reply-only jobs; guard against a command
+	// targeting a reply reporting on a job that also produced a patch, just in case.
+	if currentReporting != nil && currentReporting.InReplyTo != "" {
+		return &aidb.ErrCannotUpstream{Reason: "Cannot upstream a comment reply."}
 	}
 
 	upstreamedBy := email.FormatAddress(req.AuthorName, req.Author)
@@ -141,23 +170,27 @@ func processUpstreamSubcommand(ctx context.Context, job *aidb.Job,
 	}
 	nextStage := nextStageCfg.Name
 
-	var extraCcList []string
+	var extraCcList, addedCcList, removedCcList []string
 	if currentReporting != nil {
 		extraCcList = currentReporting.ExtraCcList
+		addedCcList = currentReporting.AddedCcList
+		removedCcList = currentReporting.RemovedCcList
 	}
 	extraCcList = email.MergeEmailLists(extraCcList, req.Cc)
-	extraCcList = email.SubtractEmailLists(extraCcList, ownEmails(ctx))
+	extraCcList = filterOwnEmails(ctx, extraCcList)
 	extraCcList = filterStageEmails(nsCfg, extraCcList)
 
 	return aidb.UpstreamReportCommand(ctx, aidb.UpstreamReportArgs{
 		Job: job,
 		Reporting: &aidb.JobReporting{
-			Stage:        nextStage,
-			Source:       nextStageCfg.ServingIntegration,
-			UpstreamedAt: spanner.NullTime{Time: aidb.TimeNow(ctx), Valid: true},
-			UpstreamedBy: spanner.NullString{StringVal: upstreamedBy, Valid: upstreamedBy != ""},
-			Version:      spanner.NullInt64{Int64: 1, Valid: true},
-			ExtraCcList:  extraCcList,
+			Stage:         nextStage,
+			Source:        nextStageCfg.ServingIntegration,
+			UpstreamedAt:  spanner.NullTime{Time: aidb.TimeNow(ctx), Valid: true},
+			UpstreamedBy:  spanner.NullString{StringVal: upstreamedBy, Valid: upstreamedBy != ""},
+			Version:       spanner.NullInt64{Int64: 1, Valid: true},
+			ExtraCcList:   extraCcList,
+			AddedCcList:   addedCcList,
+			RemovedCcList: removedCcList,
 		},
 		NoParallel:    nextStageCfg.NoParallelReports,
 		CommandSource: string(req.Source),
@@ -278,6 +311,10 @@ func apiAIPollReport(ctx context.Context, req *dashapi.PollExternalReportReq) (a
 			continue
 		}
 		stageCfg := &nsCfg.AI.Stages[idx]
+		bug, canReport := bugForAIPatch(ctx, job)
+		if !canReport {
+			continue
+		}
 		if job.Type != ai.WorkflowPatching && job.Type != ai.WorkflowPatchIteration {
 			log.Errorf(ctx, "unsupported job type for external reporting: %s (job %v)", job.Type, job.ID)
 			return nil, fmt.Errorf("unsupported job type: %s", job.Type)
@@ -303,12 +340,12 @@ func apiAIPollReport(ctx context.Context, req *dashapi.PollExternalReportReq) (a
 			if err != nil {
 				return nil, fmt.Errorf("failed to cast job results: %w", err)
 			}
-			result.Patch, err = makeNewReportResult(ctx, job, &res, version, authors)
+			result.Patch, err = makeNewReportResult(ctx, job, r, &res, version, authors)
 			if err != nil {
 				return nil, err
 			}
 		case ai.WorkflowPatchIteration:
-			err = populateIterationReportResult(ctx, job, version, r.Stage, stageCfg.ReplyToComments, result, authors)
+			err = populateIterationReportResult(ctx, job, r, version, stageCfg.ReplyToComments, result, authors)
 			if err != nil {
 				return nil, err
 			}
@@ -317,12 +354,10 @@ func apiAIPollReport(ctx context.Context, req *dashapi.PollExternalReportReq) (a
 		if result.Patch != nil {
 			var links []string
 			var closes []string
-			if job.BugID.Valid {
-				link, reporter := jobBugInfo(ctx, job.BugID)
+			if bug != nil {
+				link, reporter := bugInfoForPatch(ctx, bug)
 				closes = append(closes, link)
-				if reporter != "" && !slices.ContainsFunc(result.Patch.ReportedBy, func(val string) bool {
-					return email.EmailsMatch(val, reporter)
-				}) {
+				if reporter != "" && !email.ContainsEmail(result.Patch.ReportedBy, reporter) {
 					result.Patch.ReportedBy = append([]string{reporter}, result.Patch.ReportedBy...)
 				}
 			}
@@ -332,13 +367,19 @@ func apiAIPollReport(ctx context.Context, req *dashapi.PollExternalReportReq) (a
 		}
 
 		result.To = []string{stageCfg.MailingList}
-		if stageCfg.MergePatchCc && result.Patch != nil {
-			result.To = append(result.To, result.Patch.To...)
-			result.Cc = append(result.Cc, result.Patch.Cc...)
+		if stageCfg.MergePatchCc {
+			if result.Patch != nil {
+				result.To = append(result.To, result.Patch.To...)
+				result.Cc = append(result.Cc, result.Patch.Cc...)
+			} else {
+				result.Cc = append(result.Cc, r.AddedCcList...)
+			}
 		}
 
-		result.Cc = append(result.Cc, r.ExtraCcList...)
-		result.Cc = email.SubtractEmailLists(unique(result.Cc), result.To)
+		result.Cc = append(result.Cc, email.SubtractEmails(r.ExtraCcList, result.Cc)...)
+		// Reviewers may have asked to drop some of the people who joined the discussion.
+		result.Cc = email.SubtractEmails(result.Cc, r.RemovedCcList)
+		result.Cc = email.SubtractEmails(unique(result.Cc), result.To)
 
 		result.CanUpstream = idx < len(nsCfg.AI.Stages)-1
 		if result.Patch == nil {
@@ -353,8 +394,44 @@ func apiAIPollReport(ctx context.Context, req *dashapi.PollExternalReportReq) (a
 	return &dashapi.PollExternalReportResp{}, nil
 }
 
-func makeNewReportResult(ctx context.Context, job *aidb.Job, res *ai.PatchingOutputs,
-	version int, authors []string) (*dashapi.NewReportResult, error) {
+// aiPatchesPublished says whether AI-generated patches of the namespace leave the dashboard:
+// they are reported to the AI reporting stages (all of them are public for now) or uploaded to gerrit.
+func aiPatchesPublished(cfg *AIConfig) bool {
+	return cfg != nil && (len(cfg.Stages) != 0 || cfg.UploadPatchesToGerrit)
+}
+
+// isPublic says whether the bug is visible to everybody.
+func (bug *Bug) isPublic(ctx context.Context) bool {
+	return bug.reportingAccessLevel(ctx) == AccessPublic
+}
+
+// canPatchBug says whether AI patching jobs may be created for the bug.
+// Published AI patches would disclose the bug, so they are only possible for public bugs.
+func canPatchBug(ctx context.Context, bug *Bug) bool {
+	return bug.isPublic(ctx) || !aiPatchesPublished(getNsConfig(ctx, bug.Namespace).AI)
+}
+
+// bugForAIPatch returns the bug of the job (nil if the job is not associated with a bug) and says
+// whether the patches of the job may be published. Patching jobs are not created for the bugs
+// whose patches may not be published (see canPatchBug), so this is only the last line of defense.
+func bugForAIPatch(ctx context.Context, job *aidb.Job) (*Bug, bool) {
+	if !job.BugID.Valid {
+		return nil, true
+	}
+	bug, err := loadBug(ctx, job.BugID.StringVal)
+	if err != nil {
+		log.Errorf(ctx, "failed to load the bug of AI job %v: %v", job.ID, err)
+		return nil, false
+	}
+	if !bug.isPublic(ctx) {
+		log.Errorf(ctx, "AI job %v: refusing to publish a patch for non-public bug %v", job.ID, job.BugID.StringVal)
+		return nil, false
+	}
+	return bug, true
+}
+
+func makeNewReportResult(ctx context.Context, job *aidb.Job, reporting *aidb.JobReporting,
+	res *ai.PatchingOutputs, version int, authors []string) (*dashapi.NewReportResult, error) {
 	if res.PatchDescription == "" {
 		return nil, fmt.Errorf("patch generation result can't be empty")
 	}
@@ -374,20 +451,20 @@ func makeNewReportResult(ctx context.Context, job *aidb.Job, res *ai.PatchingOut
 	models := extractExecutedModels(trajectory)
 	var to, cc []string
 	var gitAuthors []string
-	seen := make(map[string]bool)
+	var seen []string
 	for _, a := range authors {
 		// Email recipients ('To'/'Cc') must adhere to RFC 5322 (quoting special characters like commas).
 		to = append(to, a)
-		seen[email.CanonicalEmail(a)] = true
+		seen = append(seen, a)
 		// Git patch metadata ('Authors') must be unquoted (e.g. for in-body 'From:' and 'Signed-off-by:').
 		gitAuthors = append(gitAuthors, vcs.FormatGitAuthor(a))
 	}
 
-	for _, rec := range res.Recipients {
-		if seen[email.CanonicalEmail(rec.Email)] {
+	for _, rec := range reporting.CurrentRecipients(res.Recipients) {
+		if email.ContainsEmail(seen, rec.Email) {
 			continue
 		}
-		seen[email.CanonicalEmail(rec.Email)] = true
+		seen = append(seen, rec.Email)
 
 		addr := mail.Address{Name: rec.Name, Address: rec.Email}
 		if rec.To {
@@ -417,15 +494,15 @@ func makeNewReportResult(ctx context.Context, job *aidb.Job, res *ai.PatchingOut
 	}, nil
 }
 
-func populateIterationReportResult(ctx context.Context, job *aidb.Job, version int,
-	currentStage string, replyToComments bool, result *dashapi.ReportPollResult, authors []string) error {
+func populateIterationReportResult(ctx context.Context, job *aidb.Job, reporting *aidb.JobReporting,
+	version int, replyToComments bool, result *dashapi.ReportPollResult, authors []string) error {
 	res, err := castJobResults[ai.PatchIterationOutputs](job)
 	if err != nil {
 		return fmt.Errorf("failed to cast job results: %w", err)
 	}
 
-	if res.PatchDiff != "" {
-		result.Patch, err = makeNewReportResult(ctx, job, &ai.PatchingOutputs{
+	if reporting.InReplyTo == "" {
+		result.Patch, err = makeNewReportResult(ctx, job, reporting, &ai.PatchingOutputs{
 			KernelRepo:       res.KernelRepo,
 			KernelBranch:     res.KernelBranch,
 			KernelCommit:     res.KernelCommit,
@@ -442,7 +519,7 @@ func populateIterationReportResult(ctx context.Context, job *aidb.Job, version i
 		if err != nil {
 			return err
 		}
-		result.Patch.Changelog = collectChangelog(ctx, job.ID, currentStage)
+		result.Patch.Changelog = collectChangelog(ctx, job.ID, reporting.Stage)
 	} else if replyToComments && len(res.Replies) > 0 {
 		var comments []*aidb.JobComment
 		if job.ParentReportingID.Valid {
@@ -450,6 +527,9 @@ func populateIterationReportResult(ctx context.Context, job *aidb.Job, version i
 		}
 
 		for _, r := range res.Replies {
+			if r.ReplyTo != reporting.InReplyTo {
+				continue
+			}
 			author := ""
 			for _, c := range comments {
 				if c.ExtID == r.ReplyTo {
@@ -466,6 +546,7 @@ func populateIterationReportResult(ctx context.Context, job *aidb.Job, version i
 				ReplyExtID:  r.ReplyTo,
 				ReplyAuthor: author,
 			})
+			break
 		}
 	}
 	return nil
@@ -492,7 +573,7 @@ func handleCommandError(ctx context.Context, job *aidb.Job, reporting *aidb.JobR
 		errors.As(err, &notAuthorizedErr):
 		errReason := err.Error()
 		if req.Source != "" && req.MessageExtID != "" {
-			_ = aidb.LogCommandError(ctx, aidb.LogCommandErrorArgs{
+			_ = aidb.LogCommand(ctx, aidb.LogCommandArgs{
 				JobID:         job.ID,
 				ReportingID:   reporting.ID,
 				CommandSource: string(req.Source),
@@ -557,19 +638,62 @@ func handleUnrejectCommand(ctx context.Context,
 	return &dashapi.SendExternalCommandResp{}, nil
 }
 
+// handleHoldCommand remembers the request not to report the bug of the patch further
+// (or to stop doing so). The request ends up in Bug.AIPatch.Held.
+func handleHoldCommand(ctx context.Context,
+	req *dashapi.SendExternalCommandReq) (*dashapi.SendExternalCommandResp, error) {
+	reporting, job, err := lookupJobByExtReq(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	// The email may also contain a review of the patch.
+	// Save it first: the journal record below marks the email as processed.
+	if req.Comment != nil {
+		if err := saveJobComment(ctx, job, reporting, req); err != nil {
+			return nil, err
+		}
+	}
+	action := aidb.ActionHold
+	if req.Unhold != nil {
+		action = aidb.ActionUnhold
+	}
+	if err := checkActionAuthorized(ctx, job, req); err != nil {
+		return handleCommandError(ctx, job, reporting, req, action, err)
+	}
+	err = aidb.LogCommand(ctx, aidb.LogCommandArgs{
+		JobID:         job.ID,
+		ReportingID:   reporting.ID,
+		CommandSource: string(req.Source),
+		CommandExtID:  req.MessageExtID,
+		User:          req.Author,
+		Action:        action,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &dashapi.SendExternalCommandResp{}, nil
+}
+
 func handleCommentCommand(ctx context.Context,
 	req *dashapi.SendExternalCommandReq) (*dashapi.SendExternalCommandResp, error) {
 	reporting, job, err := lookupJobByExtReq(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	if err := saveJobComment(ctx, job, reporting, req); err != nil {
+		return nil, err
+	}
+	return &dashapi.SendExternalCommandResp{}, nil
+}
 
+func saveJobComment(ctx context.Context, job *aidb.Job, reporting *aidb.JobReporting,
+	req *dashapi.SendExternalCommandReq) error {
 	textID, err := putText(ctx, job.Namespace, textJobComment, []byte(req.Comment.Body))
 	if err != nil {
-		return nil, fmt.Errorf("failed to store comment body: %w", err)
+		return fmt.Errorf("failed to store comment body: %w", err)
 	}
 
-	extraCc := email.SubtractEmailLists(req.Cc, ownEmails(ctx))
+	extraCc := filterOwnEmails(ctx, req.Cc)
 	nsCfg := getNsConfig(ctx, job.Namespace)
 	extraCc = filterStageEmails(nsCfg, extraCc)
 
@@ -585,8 +709,7 @@ func handleCommentCommand(ctx context.Context,
 		VerifiedDKIM: req.DKIM,
 	}, extraCc)
 	if err != nil && !errors.Is(err, aidb.ErrDuplicateComment) {
-		return nil, err
+		return err
 	}
-
-	return &dashapi.SendExternalCommandResp{}, nil
+	return nil
 }

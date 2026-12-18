@@ -6,9 +6,11 @@
 package osutil
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
+	"testing"
 	"time"
 )
 
@@ -22,23 +24,52 @@ func fileTimes(file string) (time.Time, time.Time, error) {
 	return modTime, modTime, nil
 }
 
-func RemoveAll(dir string) error {
-	return os.RemoveAll(dir)
-}
-
 func SystemMemorySize() uint64 {
 	return 0
+}
+
+func AvailableMemorySize() (uint64, error) {
+	return 0, errors.New("AvailableMemorySize is only supported on linux")
 }
 
 func prolongPipe(r, w *os.File) {
 }
 
-func Sandbox(cmd *exec.Cmd, user, net bool) error {
+func Sandbox(cmd *exec.Cmd, opts ...SandboxOption) error {
+	cfg, err := parseSandboxOptions(cmd, opts)
+	if err != nil {
+		return err
+	}
+	if len(cfg.env) > 0 {
+		cmd.Env = append(os.Environ(), cfg.env...)
+	}
 	return nil
 }
 
-func SandboxChown(file string) error {
+// CheckSandbox returns nil: sandboxing is not implemented on non-Linux hosts.
+func CheckSandbox() error {
 	return nil
+}
+
+func cmdArgs(cmd *exec.Cmd) []string {
+	return cmd.Args
+}
+
+func SandboxChown(files ...string) error {
+	return nil
+}
+
+func sandboxChownFile(f *os.File) error {
+	return nil
+}
+
+func RequireSandbox(t *testing.T) {
+	t.Skip("sandboxing is only supported on linux")
+}
+
+func IsSandboxOwned(t *testing.T, path string) bool {
+	t.Skip("sandboxing is only supported on linux")
+	return false
 }
 
 func setPdeathsig(cmd *exec.Cmd, hardKill bool) {

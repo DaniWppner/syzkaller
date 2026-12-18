@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/google/syzkaller/dashboard/dashapi"
-	"github.com/google/syzkaller/pkg/asset"
+	"github.com/google/syzkaller/pkg/asset/storage"
 	"github.com/google/syzkaller/pkg/corpus"
 	"github.com/google/syzkaller/pkg/db"
 	"github.com/google/syzkaller/pkg/execbackend"
@@ -110,7 +110,7 @@ type Manager struct {
 	benchMu   sync.Mutex
 	benchFile *os.File
 
-	assetStorage *asset.Storage
+	assetStorage *storage.Storage
 	fsckChecker  image.FsckChecker
 
 	reproLoop *manager.ReproLoop
@@ -340,7 +340,7 @@ func RunManager(mode *Mode, cfg *mgrconfig.Config) {
 	}
 
 	if !cfg.AssetStorage.IsEmpty() {
-		mgr.assetStorage, err = asset.StorageFromConfig(cfg.AssetStorage, mgr.dash)
+		mgr.assetStorage, err = storage.StorageFromConfig(cfg.AssetStorage, mgr.dash)
 		if err != nil {
 			log.Fatalf("failed to init asset storage: %v", err)
 		}
@@ -688,7 +688,7 @@ func (mgr *Manager) saveCrash(crash *manager.Crash) bool {
 		defer os.Remove(crash.MemoryDump)
 	}
 	if err := mgr.reporter.Symbolize(crash.Report); err != nil {
-		log.Errorf("failed to symbolize report: %v", err)
+		log.Errorf("failed to symbolize report: %v", osutil.VerboseMessage(err))
 	}
 	if crash.Type == crash_pkg.MemoryLeak {
 		mgr.mu.Lock()
@@ -757,7 +757,7 @@ func (mgr *Manager) saveCrash(crash *manager.Crash) bool {
 		}
 		// Don't store the crash locally even if we failed to upload it.
 		// There is 0 chance that one will ever look in the crashes/ folder of those instances.
-		return mgr.cfg.Reproduce && resp.NeedRepro
+		return mgr.cfg.Reproduce && mgr.reproAllowed(crash.Title) && resp.NeedRepro
 	}
 	first, err := mgr.crashStore.SaveCrash(crash)
 	if err != nil {
@@ -780,8 +780,17 @@ func (mgr *Manager) needLocalRepro(crash *manager.Crash) bool {
 	return mgr.crashStore.MoreReproAttempts(crash.Title)
 }
 
+// reproAllowed reports whether a bug with the given title passes the reproduce_only filter.
+func (mgr *Manager) reproAllowed(title string) bool {
+	return mgr.cfg.ReproduceOnlyRe == nil || mgr.cfg.ReproduceOnlyRe.MatchString(title)
+}
+
 func (mgr *Manager) NeedRepro(crash *manager.Crash) bool {
 	if !mgr.cfg.Reproduce {
+		return false
+	}
+	// Manual dashboard requests are explicit, so they bypass reproduce_only.
+	if !crash.Manual && !mgr.reproAllowed(crash.Title) {
 		return false
 	}
 	if crash.FromHub || crash.FromDashboard {
@@ -1127,7 +1136,7 @@ func (mgr *Manager) BugFrames() (leaks, races []string) {
 }
 
 func (mgr *Manager) MachineChecked(features flatrpc.Feature,
-	enabledSyscalls map[*prog.Syscall]bool) error {
+	enabledSyscalls map[*prog.Syscall]bool, capabilities *vminfo.Capabilities) error {
 	if len(enabledSyscalls) == 0 {
 		return fmt.Errorf("all system calls are disabled")
 	}
@@ -1222,8 +1231,7 @@ func (mgr *Manager) MachineChecked(features flatrpc.Feature,
 		mgr.serv.SetSource(queue.DefaultOpts(ctx, opts))
 		return nil
 	case ModeRunTests:
-		mgr.runTestsMode(features, enabledSyscalls)
-		return nil
+		return mgr.runTestsMode(features, enabledSyscalls, capabilities)
 	case ModeIfaceProbe:
 		exec := queue.Plain()
 		go func() {
@@ -1243,7 +1251,11 @@ func (mgr *Manager) MachineChecked(features flatrpc.Feature,
 	panic(fmt.Sprintf("unexpected mode %q", mgr.mode.Name))
 }
 
-func (mgr *Manager) runTestsMode(features flatrpc.Feature, enabledSyscalls map[*prog.Syscall]bool) {
+func (mgr *Manager) runTestsMode(features flatrpc.Feature, enabledSyscalls map[*prog.Syscall]bool,
+	capabilities *vminfo.Capabilities) error {
+	if err := capabilities.Check(mgr.cfg.RequiredTestCapabilities); err != nil {
+		return err
+	}
 	ctx := &runtest.Context{
 		Dir:      filepath.Join(mgr.cfg.Syzkaller, "sys", mgr.cfg.Target.OS, "test"),
 		Target:   mgr.cfg.Target,
@@ -1251,10 +1263,11 @@ func (mgr *Manager) runTestsMode(features flatrpc.Feature, enabledSyscalls map[*
 		EnabledCalls: map[string]map[*prog.Syscall]bool{
 			mgr.cfg.Sandbox: enabledSyscalls,
 		},
-		LogFunc: func(text string) { fmt.Println(text) },
-		Verbose: true,
-		Debug:   *flagDebug,
-		Tests:   *flagTests,
+		LogFunc:      func(text string) { fmt.Println(text) },
+		Verbose:      true,
+		Debug:        *flagDebug,
+		Tests:        *flagTests,
+		Capabilities: capabilities.Properties(),
 	}
 	ctx.Init()
 	go func() {
@@ -1287,6 +1300,7 @@ func (mgr *Manager) runTestsMode(features flatrpc.Feature, enabledSyscalls map[*
 		mgr.exit("tests")
 	}()
 	mgr.serv.SetSource(ctx)
+	return nil
 }
 
 type corpusRunner struct {
@@ -1429,10 +1443,10 @@ func (mgr *Manager) trackUsedFiles() {
 				log.Fatalf("failed to stat %v: %v", f, err)
 			}
 			if mod != stat.ModTime() {
-				log.Fatalf("file %v that syz-manager uses has been modified by an external program\n"+
-					"this can lead to arbitrary syz-manager misbehavior\n"+
-					"modification time has changed: %v -> %v\n"+
-					"don't modify files that syz-manager uses. exiting to prevent harm",
+				log.Fatalf(`file %v that syz-manager uses has been modified by an external program
+this can lead to arbitrary syz-manager misbehavior
+modification time has changed: %v -> %v
+don't modify files that syz-manager uses. exiting to prevent harm`,
 					f, mod, stat.ModTime())
 			}
 		}
@@ -1440,7 +1454,7 @@ func (mgr *Manager) trackUsedFiles() {
 }
 
 func (mgr *Manager) dashboardReporter() {
-	webAddr := publicWebAddr(mgr.cfg.HTTP)
+	webAddr := publicWebAddr(mgr.cfg)
 	triageInfoSent := false
 	var lastFuzzingTime time.Duration
 	var lastCrashes, lastSuppressedCrashes, lastExecs uint64
@@ -1543,10 +1557,14 @@ func (mgr *Manager) CoverageFilter(modules []*vminfo.KernelModule) ([]uint64, er
 	return pcs, nil
 }
 
-func publicWebAddr(addr string) string {
-	if addr == "" {
-		return ""
+func publicWebAddr(cfg *mgrconfig.Config) string {
+	if cfg.HTTP == "" {
+		return "" // Web UI is disabled.
 	}
+	if cfg.HTTPPublicURL != "" {
+		return cfg.HTTPPublicURL
+	}
+	addr := cfg.HTTP
 	_, port, err := net.SplitHostPort(addr)
 	if err == nil && port != "" {
 		if host, err := os.Hostname(); err == nil {

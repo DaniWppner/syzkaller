@@ -316,7 +316,8 @@ func (job *triageJob) doHandleCall(p *prog.Prog, call int, info *triageCall, fPC
 				FromFPCovOrigin: fPCovOrigin,
 			},
 		})
-		if job.fuzzer.Config.Comparisons && call >= 0 {
+		if job.fuzzer.Config.Comparisons && call >= 0 &&
+			!job.fuzzer.Config.NoMutateCalls[p.Calls[call].Meta.ID] {
 			job.fuzzer.startJob(job.fuzzer.statJobsHints, &hintsJob{
 				exec: smashJobQueue,
 				p:    p.Clone(),
@@ -502,8 +503,8 @@ func (job *triageJob) stopDeflake(run, needRuns int, noNewSignal bool, noNewFPCo
 			haveFPCover = false
 		}
 	}
-	if job.flags&ProgFromCorpus == 0 {
-		// For fuzzing programs we stop if we already have the right deflaked signal for all calls,
+	if job.flags&ProgFromCorpus == 0 || job.fuzzer.Config.PatchTest {
+		// By default, we stop if we already have the right deflaked signal for all calls,
 		// or there's no chance to get coverage common to needRuns for all calls.
 		if run >= deflakeMaxRuns {
 			return 0
@@ -849,6 +850,7 @@ func (job *faultInjectionJob) run(fuzzer *Fuzzer) {
 			job.call, job.p.CallName(job.call), nth)
 		newProg := job.p.Clone()
 		newProg.Calls[job.call].Props.FailNth = nth
+		newProg.DeriveLineage(job.p.UUID, prog.LineageFaultInjection)
 		result := fuzzer.execute(job.exec, &queue.Request{
 			Prog: newProg,
 			Stat: fuzzer.statExecFaultInject,

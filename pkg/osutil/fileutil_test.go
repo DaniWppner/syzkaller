@@ -5,6 +5,7 @@ package osutil
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -23,9 +24,10 @@ func TestProcessTempDir(t *testing.T) {
 			var dirs []string
 			for range P / 2 {
 				dir, err := ProcessTempDir(tmp)
-				if err != nil {
-					t.Fatalf("failed to create process temp dir")
-				}
+				require.NoError(t, err)
+				info, err := os.Stat(dir)
+				require.NoError(t, err)
+				assert.Equal(t, os.FileMode(0700), info.Mode().Perm())
 				dirs = append(dirs, dir)
 			}
 			for _, dir := range dirs {
@@ -62,18 +64,4 @@ func TestProcessTempDir(t *testing.T) {
 			}
 		}()
 	}
-}
-
-func TestGrepFiles(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, FillDirectory(dir, map[string]string{
-		"a.c":     `must be found`,
-		"a/b.c":   `nested`,
-		"a/b/c.c": `even more nested, must be found`,
-		"a.txt":   `must be found, but has a different extension`,
-	}))
-
-	ret, err := GrepFiles(dir, ".c", []byte(`must be found`))
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"a.c", "a/b/c.c"}, ret)
 }

@@ -63,8 +63,12 @@ type KernelConfig struct {
 	// this minimized one.
 	BaselineConfig []byte
 	Userspace      string
+	// Optional VM image used to build the kernel, needed for some cross-compilation targets.
+	BuilderImage string
 	// Extra commits to cherry pick to older kernel revisions.
 	Backports []vcs.BackportCommit
+	// Extra host directories to mount read-only inside the git sandbox (e.g. --reference repo).
+	RepoReadOnlyDirs []string
 }
 
 type SyzkallerConfig struct {
@@ -145,7 +149,9 @@ func Run(cfg *Config) (*Result, error) {
 		return nil, err
 	}
 	cfg.Manager.Cover = false // it's not supported somewhere back in time
-	repo, err := vcs.NewRepo(cfg.Manager.TargetOS, cfg.Manager.Type, cfg.Manager.KernelSrc)
+	kernelDir := cmp.Or(cfg.Manager.KernelBuildSrc, cfg.Manager.KernelSrc)
+	repo, err := vcs.NewRepo(cfg.Manager.TargetOS, cfg.Manager.Type, kernelDir,
+		vcs.OptReadOnlyDirs(cfg.Kernel.RepoReadOnlyDirs...))
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +188,7 @@ func runImpl(cfg *Config, repo vcs.Repo, inst instance.Env) (*Result, error) {
 			LinkerBin:    cfg.Linker,
 			CcacheBin:    cfg.Ccache,
 			UserspaceDir: cfg.Kernel.Userspace,
+			BuilderImage: cfg.Kernel.BuilderImage,
 			CmdlineFile:  cfg.Kernel.Cmdline,
 			SysctlFile:   cfg.Kernel.Sysctl,
 			KernelConfig: cfg.Kernel.Config,
@@ -656,6 +663,13 @@ func (env *env) test() (*testResult, error) {
 		return res, fmt.Errorf("couldn't get repo HEAD: %w", err)
 	}
 	if err != nil {
+		if _, ok := errors.AsType[*build.InfraError](err); ok {
+			// The build failed for reasons unrelated to the kernel tree (e.g. the build VM
+			// did not boot), so we know nothing about this commit. Skipping it could lead
+			// to a wrong bisection result, so abort the bisection with an infra error.
+			env.logf("failed building %v: %v", current.Hash, err)
+			return res, err
+		}
 		errInfo := fmt.Sprintf("failed building %v: ", current.Hash)
 		if verr, ok := errors.AsType[*osutil.VerboseError](err); ok {
 			errInfo += verr.Error()
@@ -683,7 +697,7 @@ func (env *env) test() (*testResult, error) {
 
 	testStart := time.Now()
 
-	results, err := env.inst.Test(numTests, cfg.Repro.Syz, cfg.Repro.Opts, cfg.Repro.C, false)
+	results, err := env.inst.Test(numTests, cfg.Repro.Syz, cfg.Repro.Opts, cfg.Repro.C, instance.TestOpts{})
 	env.testTime += time.Since(testStart)
 	if err != nil {
 		problem := fmt.Sprintf("repro testing failure: %v", err)

@@ -22,6 +22,8 @@ const (
 	WorkflowSeedGen            = WorkflowType("seed-gen")
 	WorkflowSeedGenFileLine    = WorkflowType("seed-gen-file-line")
 	WorkflowFindingTriage      = WorkflowType("finding-triage")
+	WorkflowBisectCause        = WorkflowType("bisect-cause")
+	WorkflowBisectFix          = WorkflowType("bisect-fix")
 )
 
 // Outputs of various workflow types.
@@ -43,13 +45,13 @@ type PatchIterationOutputs struct {
 	ReportedBy  []string
 	SuggestedBy []string
 
+	// To/Cc changes requested by reviewers: email addresses to add to Cc and to remove from To/Cc.
+	// They are not applied to Recipients, the dashboard keeps track of them.
+	AddedCc   []string `json:",omitempty"`
+	RemovedCc []string `json:",omitempty"`
+
 	NewChangeLog string
 	Replies      []CommentReply
-}
-
-type EmailTag struct {
-	Tag   string `jsonschema:"The name of the tag, e.g., 'Reviewed-by', 'Acked-by' (without the trailing colon)."`
-	Value string `jsonschema:"The value associated with the tag, e.g., 'Name <email>'."`
 }
 
 type CommentReply struct {
@@ -105,10 +107,25 @@ type Recipient struct {
 	To    bool // whether the recipient should be on the To or Cc line
 }
 
+const (
+	KCSANFailureDetectableByKASAN = "kasan"
+	KCSANFailureDetectableByKMSAN = "kmsan"
+	KCSANFailureDetectableByAny   = "any"
+	KCSANFailureDetectableByUser  = "user"
+	KCSANFailureDetectableByNone  = "none"
+)
+
 type AssessmentKCSANOutputs struct {
-	Benign      bool
-	Explanation string
+	Benign              bool
+	FailureDetectableBy string `json:",omitempty"`
+	Explanation         string
 }
+
+const (
+	InfoLeakNone      = "none"
+	InfoLeakPointers  = "pointers"
+	InfoLeakArbitrary = "arbitrary"
+)
 
 // AssessmentSecurityOutputs holds security assessment results.
 // Note: this struct is used in dashboard config predicates.
@@ -126,11 +143,54 @@ type AssessmentSecurityOutputs struct {
 	RemoteTrigger     bool
 	PeripheralTrigger bool
 	FilesystemTrigger bool
+
+	RootCauseSummary  string   `json:",omitempty"`
+	RootCauseAnalysis string   `json:",omitempty"`
+	RootCauseFiles    []string `json:",omitempty"`
+	MemoryCorruption  bool     `json:",omitempty"`
+	InfoLeak          string   `json:",omitempty"`
+	FuzzingArtifact   bool     `json:",omitempty"`
+	RequiredCaps      []string `json:",omitempty"`
+	NetworkNeedsSetup bool     `json:",omitempty"`
 }
 
 type ModerationOutputs struct {
 	Actionable  bool
 	Explanation string
+}
+
+// BisectOutputs holds the results common to the bisect-cause and bisect-fix workflows.
+type BisectOutputs struct {
+	// KernelCommit is the commit the bisection ran on (for bisect-fix, the newer commit
+	// the fix was searched up to).
+	KernelCommit string
+	// Commits that introduced (bisect-cause) or fixed (bisect-fix) the bug (multiple only when
+	// all of them together were strictly required); empty if not identified.
+	Commits []Commit `json:",omitempty"`
+	// IsRelease is set if the primary commit (Commits[0]) is a release commit
+	// (including release candidates), in which case the bisection is treated as inconclusive.
+	IsRelease       bool   `json:",omitempty"`
+	BisectReasoning string `json:",omitempty"`
+}
+
+type BisectCauseOutputs struct {
+	BisectOutputs
+}
+
+type BisectFixOutputs struct {
+	BisectOutputs
+	// BugStillPresent is set if the bug is determined to still be present at KernelCommit,
+	// in which case Commits is empty.
+	BugStillPresent bool `json:",omitempty"`
+}
+
+type Commit struct {
+	Hash        string
+	Title       string
+	AuthorName  string
+	AuthorEmail string
+	Date        time.Time
+	Recipients  []Recipient `json:",omitempty"`
 }
 
 type ReproOutputs struct {

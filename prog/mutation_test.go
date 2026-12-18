@@ -7,9 +7,13 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/google/syzkaller/pkg/testutil"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMutationFlags(t *testing.T) {
@@ -189,6 +193,70 @@ func TestMutateNoSquash(t *testing.T) {
 			t.Fatalf("squashAny mutated a no_squash call: %s", p1.Serialize())
 		}
 	}
+}
+
+func TestMutateSplice(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	p, err := target.Deserialize([]byte(`test$recur0(&(0x7f0000000000)={&(0x7f0000000040)})`), Strict)
+	require.NoError(t, err)
+
+	p0, err := target.Deserialize([]byte(`r0 = mutate5(&(0x7f0000000000)='./file0\x00', 0x0)
+mutate6(r0, &(0x7f0000000040)='\x00', 0x1)
+test$recur0(&(0x7f0000000080)={&(0x7f00000000c0)})
+test$opt1(0x0)
+test$opt2(&(0x7f0000001000/0x1000)=nil)
+`), Strict)
+	require.NoError(t, err)
+
+	ctx := &mutator{
+		p:      p,
+		r:      newRand(target, rand.NewSource(0)),
+		ncalls: 10,
+		ct:     target.DefaultChoiceTable(),
+		corpus: []*Prog{p0},
+		opts:   DefaultMutateOpts,
+	}
+	require.True(t, ctx.splice())
+
+	want := `r0 = mutate5(&(0x7f0000000080)='./file0\x00', 0x0)
+mutate6(r0, &(0x7f00000000c0)='\x00', 0x1)
+test$recur0(&(0x7f0000000100)={&(0x7f0000000140)})
+test$opt1(0x0)
+test$opt2(&(0x7f0000001000/0x1000)=nil)
+test$recur0(&(0x7f0000000000)={&(0x7f0000000040)})
+`
+	assert.Equal(t, want, string(p.Serialize()))
+}
+
+func TestResourceCentricRelocate(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	p, err := target.Deserialize([]byte(`mutate9(&(0x7f0000000000)='./file0\x00')`), Strict)
+	require.NoError(t, err)
+
+	p0, err := target.Deserialize([]byte(`r0 = mutate5(&(0x7f0000000000)='./file0\x00', 0x0)
+mutate6(r0, &(0x7f0000000040)='\x00', 0x1)
+`), Strict)
+	require.NoError(t, err)
+
+	ct := target.DefaultChoiceTable()
+	corpus := []*Prog{p0}
+	s := analyze(ct, corpus, p, nil)
+	r := newRand(target, rand.NewSource(0))
+
+	consumerMeta := target.SyscallMap["fallback$1"]
+	resType := consumerMeta.Args[0].Type.(*ResourceType)
+	arg, calls := r.resourceCentric(s, resType, DirIn)
+	require.NotNil(t, arg)
+	require.NotEmpty(t, calls)
+
+	p.Calls = append(p.Calls, calls...)
+	p.Calls = append(p.Calls, MakeCall(consumerMeta, []Arg{arg}))
+	want := `mutate9(&(0x7f0000000000)='./file0\x00')
+r0 = mutate5(&(0x7f0000000040)='./file0\x00', 0x0)
+mutate6(r0, &(0x7f0000000080)='\x00', 0x1)
+fallback$1(r0)
+`
+	assert.Equal(t, want, string(p.Serialize()))
 }
 
 func TestSizeMutateArg(t *testing.T) {
@@ -506,3 +574,158 @@ func BenchmarkStoreLoadInt(b *testing.B) {
 }
 
 var sink any
+
+func TestCloneLineage(t *testing.T) {
+	target, rs, _ := initTest(t)
+	p := target.Generate(rs, 5, target.DefaultChoiceTable())
+	parent, donor := uuid.New(), uuid.New()
+	p.Parents = make([]uuid.UUID, 1, 8)
+	p.Parents[0] = parent
+	p.LastSteps = make([]LineageOp, 1, 8)
+	p.LastSteps[0] = LineageMutateArg
+	origUUID := p.UUID
+
+	p1 := p.Clone()
+	assert.Equal(t, p.UUID, p1.UUID)
+	assert.Equal(t, p.Parents, p1.Parents)
+	assert.Equal(t, p.LastSteps, p1.LastSteps)
+
+	p1.LastSteps = append(p1.LastSteps, LineageCollideAsync)
+	p1.addLineageDonor(donor)
+	assert.Equal(t, []LineageOp{LineageMutateArg}, p.LastSteps)
+	assert.Equal(t, []uuid.UUID{parent}, p.Parents)
+	// An append to a shared backing array would be visible past the original's length.
+	assert.Equal(t, []LineageOp{LineageMutateArg, LineageInvalid}, p.LastSteps[:2])
+	assert.Equal(t, []uuid.UUID{parent, uuid.Nil}, p.Parents[:2])
+
+	p1.DeriveLineage(p1.UUID, LineageSplice)
+	assert.Equal(t, origUUID, p.UUID)
+	assert.Equal(t, []uuid.UUID{parent}, p.Parents)
+	assert.Equal(t, []LineageOp{LineageMutateArg}, p.LastSteps)
+}
+
+func TestMutateLineage(t *testing.T) {
+	target, rs, iters := initTest(t)
+	ct := target.DefaultChoiceTable()
+	var corpus []*Prog
+	corpusIDs := make(map[uuid.UUID]bool)
+	for range 10 {
+		p := target.Generate(rs, 10, ct)
+		corpus = append(corpus, p)
+		corpusIDs[p.UUID] = true
+	}
+	mutationOps := []LineageOp{LineageSquash, LineageSplice, LineageInsertCall, LineageMutateArg, LineageRemoveCall}
+	donorOps := []LineageOp{LineageSplice, LineageInsertCall, LineageMutateArg}
+	for i := range iters {
+		orig := corpus[i%len(corpus)]
+		origUUID := orig.UUID
+		p := orig.Clone()
+		p.Mutate(rs, 20, ct, nil, corpus)
+		assert.NotEqual(t, uuid.Nil, p.UUID)
+		assert.NotEqual(t, origUUID, p.UUID)
+		require.NotEmpty(t, p.Parents)
+		assert.Equal(t, origUUID, p.Parents[0])
+		seen := make(map[uuid.UUID]bool)
+		for _, parent := range p.Parents {
+			assert.False(t, seen[parent], "duplicate parent %v", parent)
+			seen[parent] = true
+		}
+		for _, donor := range p.Parents[1:] {
+			assert.True(t, corpusIDs[donor], "donor %v is not a corpus program", donor)
+		}
+		assert.NotEmpty(t, p.LastSteps)
+		for _, op := range p.LastSteps {
+			assert.Contains(t, mutationOps, op)
+		}
+		if len(p.Parents) > 1 {
+			assert.True(t, slices.ContainsFunc(p.LastSteps, func(op LineageOp) bool {
+				return slices.Contains(donorOps, op)
+			}), "donors without a donor operation: %v", p.LastSteps)
+		}
+		assert.Equal(t, origUUID, orig.UUID)
+		assert.Empty(t, orig.Parents)
+		assert.Empty(t, orig.LastSteps)
+	}
+}
+
+func TestMutateSpliceLineage(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	p, err := target.Deserialize([]byte(`test$recur0(&(0x7f0000000000)={&(0x7f0000000040)})`), Strict)
+	require.NoError(t, err)
+	p0, err := target.Deserialize([]byte(`r0 = mutate5(&(0x7f0000000000)='./file0\x00', 0x0)
+mutate6(r0, &(0x7f0000000040)='\x00', 0x1)
+`), Strict)
+	require.NoError(t, err)
+	tests := []struct {
+		name    string
+		donor   *Prog
+		parents []uuid.UUID
+	}{
+		{"other", p0, []uuid.UUID{p.UUID, p0.UUID}},
+		{"self", p, []uuid.UUID{p.UUID}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p1 := p.Clone()
+			p1.DeriveLineage(p.UUID)
+			ctx := &mutator{
+				p:      p1,
+				r:      newRand(target, rand.NewSource(0)),
+				ncalls: 10,
+				ct:     target.DefaultChoiceTable(),
+				corpus: []*Prog{test.donor},
+				opts:   DefaultMutateOpts,
+			}
+			require.True(t, ctx.splice())
+			assert.Equal(t, []LineageOp{LineageSplice}, p1.LastSteps)
+			assert.Equal(t, test.parents, p1.Parents)
+		})
+	}
+}
+
+func TestResourceCentricLineage(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	p, err := target.Deserialize([]byte(`mutate9(&(0x7f0000000000)='./file0\x00')`), Strict)
+	require.NoError(t, err)
+	p0, err := target.Deserialize([]byte(`r0 = mutate5(&(0x7f0000000000)='./file0\x00', 0x0)
+mutate6(r0, &(0x7f0000000040)='\x00', 0x1)
+`), Strict)
+	require.NoError(t, err)
+	corpus := []*Prog{p0}
+	consumerMeta := target.SyscallMap["fallback$1"]
+
+	ct := target.DefaultChoiceTable()
+	r := newRand(target, rand.NewSource(0))
+	arg, calls := r.resourceCentric(analyze(ct, corpus, p, nil), consumerMeta.Args[0].Type.(*ResourceType), DirIn)
+	require.NotNil(t, arg)
+	require.NotEmpty(t, calls)
+	assert.Equal(t, []uuid.UUID{p0.UUID}, r.resourceDonors)
+
+	// Only the consumer of the resource (or the call already in p) can be inserted,
+	// and only p0 offers the resource.
+	ct = target.BuildChoiceTable(nil, map[*Syscall]bool{consumerMeta: true, target.SyscallMap["mutate9"]: true})
+	donated := 0
+	for seed := range int64(100) {
+		p1 := p.Clone()
+		p1.DeriveLineage(p.UUID)
+		ctx := &mutator{
+			p:      p1,
+			r:      newRand(target, rand.NewSource(seed)),
+			ncalls: 10,
+			ct:     ct,
+			corpus: corpus,
+			opts:   DefaultMutateOpts,
+		}
+		require.True(t, ctx.insertCall())
+		assert.Equal(t, []LineageOp{LineageInsertCall}, p1.LastSteps)
+		assert.Empty(t, ctx.r.resourceDonors)
+		if len(p1.Parents) > 1 {
+			assert.Equal(t, []uuid.UUID{p.UUID, p0.UUID}, p1.Parents)
+			assert.Contains(t, string(p1.Serialize()), "mutate5(")
+			donated++
+		} else {
+			assert.Equal(t, []uuid.UUID{p.UUID}, p1.Parents)
+		}
+	}
+	assert.NotZero(t, donated, "resourceCentric was never used by insertCall")
+}

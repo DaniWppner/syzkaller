@@ -41,10 +41,11 @@ type kernelContext struct {
 	serv       execbackend.Server
 	servStats  rpcserver.Stats
 	crashes    chan *report.Report
+	vmPool     *vm.Pool
 	pool       *vm.Dispatcher
 	features   flatrpc.Feature
 	candidates chan []fuzzer.Candidate
-	// Once candidates is assigned, candidatesCount holds their original count.
+	// Once fuzzer is set, candidatesCount holds the number of initially queued (filtered) candidates.
 	candidatesCount atomic.Int64
 
 	coverFilters    manager.CoverageFilters
@@ -84,13 +85,21 @@ func setup(name string, cfg *mgrconfig.Config, debug bool) (*kernelContext, erro
 		return nil, fmt.Errorf("failed to create rpc server for %q: %w", name, err)
 	}
 
-	vmPool, err := vm.Create(cfg, debug)
+	kernelCtx.vmPool, err = vm.Create(cfg, debug)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create vm.Pool for %q: %w", name, err)
 	}
 
-	kernelCtx.pool = vm.NewDispatcher(vmPool, kernelCtx.fuzzerInstance)
+	kernelCtx.pool = vm.NewDispatcher(kernelCtx.vmPool, kernelCtx.fuzzerInstance)
 	return kernelCtx, nil
+}
+
+// close releases the resources held by the kernel context.
+// It must only be called once Loop has returned (or if Loop was never started).
+func (kc *kernelContext) close() {
+	if err := kc.vmPool.Close(); err != nil {
+		log.Logf(0, "%s: failed to close the vm pool: %v", kc.name, err)
+	}
 }
 
 func (kc *kernelContext) Loop(ctx context.Context) error {
@@ -141,7 +150,7 @@ func (kc *kernelContext) BugFrames() (leaks, races []string) {
 }
 
 func (kc *kernelContext) MachineChecked(features flatrpc.Feature,
-	syscalls map[*prog.Syscall]bool) error {
+	syscalls map[*prog.Syscall]bool, capabilities *vminfo.Capabilities) error {
 	if len(syscalls) == 0 {
 		return fmt.Errorf("all system calls are disabled")
 	}
@@ -191,15 +200,23 @@ func (kc *kernelContext) setupFuzzer(features flatrpc.Feature, syscalls map[*pro
 	case candidates = <-kc.candidates:
 	case <-kc.ctx.Done():
 		// The loop will be aborted later.
-		break
+		return fuzzerObj
 	}
-	// We assign kc.fuzzer after kc.candidatesCount to simplify the triageProgress implementation.
-	kc.candidatesCount.Store(int64(len(candidates)))
-	kc.fuzzer.Store(fuzzerObj)
-
 	filtered := manager.FilterCandidates(candidates, syscalls, false).Candidates
+	// Static seeds from sys/*/test do not have ProgSmashed set by LoadSeeds,
+	// so mark all initial candidates as smashed to avoid spending patch fuzzing
+	// time budget on smashing them at startup.
+	for i := range filtered {
+		filtered[i].Flags |= fuzzer.ProgSmashed
+	}
 	log.Logf(0, "%s: adding %d seeds", kc.name, len(filtered))
 	fuzzerObj.AddCandidates(filtered)
+
+	// Publish kc.fuzzer only after candidates are queued so TriageProgress never
+	// observes CandidatesToTriage() == 0 before AddCandidates runs.
+	// Assign kc.fuzzer after kc.candidatesCount to simplify TriageProgress.
+	kc.candidatesCount.Store(int64(len(filtered)))
+	kc.fuzzer.Store(fuzzerObj)
 
 	go func() {
 		if !kc.cfg.Cover {

@@ -71,7 +71,10 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 		corpus:   corpus,
 		opts:     opts,
 	}
+	p.DeriveLineage(p.UUID)
 	for stop, ok := false, false; !stop; stop = ok && len(p.Calls) != 0 && r.oneOf(opts.ExpectedIterations) {
+		// Drop donors picked by an operator that was not applied.
+		r.resourceDonors = r.resourceDonors[:0]
 		val := r.Intn(totalWeight)
 		val -= opts.SquashWeight
 		if val < 0 {
@@ -116,6 +119,14 @@ type mutator struct {
 	opts     MutateOpts
 }
 
+// addResourceDonors records the corpus programs that resourceCentric took resources from as donors.
+func (ctx *mutator) addResourceDonors() {
+	for _, donor := range ctx.r.resourceDonors {
+		ctx.p.addLineageDonor(donor)
+	}
+	ctx.r.resourceDonors = ctx.r.resourceDonors[:0]
+}
+
 // This function selects a random other program p0 out of the corpus, and
 // mutates ctx.p as follows: preserve ctx.p's Calls up to a random index i
 // (exclusive) concatenated with p0's calls from index i (inclusive).
@@ -124,13 +135,19 @@ func (ctx *mutator) splice() bool {
 	if len(ctx.corpus) == 0 || len(p.Calls) == 0 || len(p.Calls) >= ctx.ncalls {
 		return false
 	}
+	s := analyze(ctx.ct, ctx.corpus, p, nil)
 	p0 := ctx.corpus[r.Intn(len(ctx.corpus))]
 	p0c := p0.Clone()
+	for _, c := range p0c.Calls {
+		s.relocateCall(c)
+	}
 	idx := r.Intn(len(p.Calls))
 	p.Calls = append(p.Calls[:idx], append(p0c.Calls, p.Calls[idx:]...)...)
 	for i := len(p.Calls) - 1; i >= ctx.ncalls; i-- {
 		p.RemoveCall(i)
 	}
+	p.LastSteps = append(p.LastSteps, LineageSplice)
+	p.addLineageDonor(p0.UUID)
 	return true
 }
 
@@ -149,8 +166,12 @@ func (ctx *mutator) squashAny() bool {
 	if ptr.call.Meta.Attrs.NoSquash {
 		return false
 	}
+	squashed := false
 	if !p.Target.isAnyPtr(ptr.arg.Type()) {
 		p.Target.squashPtr(ptr.arg)
+		// The program is changed even if there are no blobs to mutate below.
+		p.LastSteps = append(p.LastSteps, LineageSquash)
+		squashed = true
 	}
 	var blobs []*DataArg
 	var bases []*PointerArg
@@ -175,6 +196,9 @@ func (ctx *mutator) squashAny() bool {
 	arg := blobs[idx]
 	base := bases[idx]
 	baseSize := base.Res.Size()
+	if !squashed {
+		p.LastSteps = append(p.LastSteps, LineageSquash)
+	}
 	arg.data = mutateData(r, arg.Data(), 0, maxBlobLen)
 	// Update base pointer if size has increased.
 	if baseSize < base.Res.Size() {
@@ -199,6 +223,8 @@ func (ctx *mutator) insertCall() bool {
 	s := analyze(ctx.ct, ctx.corpus, p, c)
 	calls := r.generateCall(s, p, idx)
 	p.insertBefore(c, calls)
+	p.LastSteps = append(p.LastSteps, LineageInsertCall)
+	ctx.addResourceDonors()
 	for len(p.Calls) > ctx.ncalls {
 		p.RemoveCall(idx)
 	}
@@ -213,6 +239,7 @@ func (ctx *mutator) removeCall() bool {
 	}
 	idx := r.Intn(len(p.Calls))
 	p.RemoveCall(idx)
+	p.LastSteps = append(p.LastSteps, LineageRemoveCall)
 	return true
 }
 
@@ -239,6 +266,7 @@ func (ctx *mutator) mutateArg() bool {
 		return false
 	}
 	updateSizes := true
+	changed := false
 	for stop, ok := false, false; !stop; stop = ok && r.oneOf(ctx.opts.MutateArgCount) {
 		ok = true
 		ma := &mutationArgs{target: p.Target, ignoreLengths: c.Meta.Attrs.KFuzzTest}
@@ -248,8 +276,10 @@ func (ctx *mutator) mutateArg() bool {
 		}
 		s := analyze(ctx.ct, ctx.corpus, p, c)
 		arg, argCtx := ma.chooseArg(r.Rand)
+		mark := len(r.resourceDonors)
 		calls, ok1 := p.Target.mutateArg(r, s, arg, argCtx, &updateSizes)
 		if !ok1 {
+			r.resourceDonors = r.resourceDonors[:mark]
 			ok = false
 			continue
 		}
@@ -267,6 +297,12 @@ func (ctx *mutator) mutateArg() bool {
 		}
 		if updateSizes || fieldsPatched {
 			p.Target.assignSizesCall(c)
+		}
+		ctx.addResourceDonors()
+		if !changed {
+			// Later iterations may return false after this one has already changed the program.
+			p.LastSteps = append(p.LastSteps, LineageMutateArg)
+			changed = true
 		}
 	}
 	return true

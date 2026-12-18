@@ -6,6 +6,7 @@ package bisect
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/google/syzkaller/pkg/mgrconfig"
 	"github.com/google/syzkaller/pkg/report"
 	"github.com/google/syzkaller/pkg/report/crash"
+	"github.com/google/syzkaller/pkg/testutil"
 	"github.com/google/syzkaller/pkg/vcs"
 	"github.com/google/syzkaller/sys/targets"
 	"github.com/stretchr/testify/assert"
@@ -53,10 +55,13 @@ func (env *testEnv) BuildKernel(buildCfg *instance.BuildKernelConfig) (string, b
 	if env.config == "baseline-fails" {
 		return "", details, fmt.Errorf("failure")
 	}
+	if commit >= env.test.buildInfraErrStart && commit <= env.test.buildInfraErrEnd {
+		return "", details, &build.InfraError{Title: "failed to boot build VM"}
+	}
 	return "", details, nil
 }
 
-func (env *testEnv) Test(numVMs int, reproSyz, reproOpts, reproC []byte, collectCoverage bool) (
+func (env *testEnv) Test(numVMs int, reproSyz, reproOpts, reproC []byte, opts instance.TestOpts) (
 	[]instance.EnvTestResult, error) {
 	commit := env.headCommit()
 	if commit >= env.test.brokenStart && commit <= env.test.brokenEnd ||
@@ -249,7 +254,8 @@ func testBisection(t *testing.T, baseDir string, test BisectionTest) {
 		if test.expectErr != (err != nil) {
 			t.Fatalf("expected error %v, got %v", test.expectErr, err)
 		}
-		if test.expectErrType != nil && !errors.As(err, &test.expectErrType) {
+		if test.expectErrType != nil &&
+			!errors.As(err, reflect.New(reflect.TypeOf(test.expectErrType)).Interface()) {
 			t.Fatalf("expected %#v error, got %#v", test.expectErrType, err)
 		}
 		if err != nil {
@@ -267,8 +273,9 @@ func testBisection(t *testing.T, baseDir string, test BisectionTest) {
 	res, err := runImpl(cfg, r, inst)
 	checkBisectionError(test, res, err)
 	if !test.crossTree && !test.noFakeHashTest {
+		// Use a well-formed but missing hash, a malformed one is an error in Contains.
 		// Should be mitigated via GetCommitByTitle during bisection.
-		cfg.Kernel.Commit = fmt.Sprintf("fake-hash-for-%v-%v", cfg.Kernel.Commit, cfg.Kernel.CommitTitle)
+		cfg.Kernel.Commit = "0000000000000000000000000000000000000000"
 		res, err = runImpl(cfg, r, inst)
 		checkBisectionError(test, res, err)
 	}
@@ -316,7 +323,10 @@ type BisectionTest struct {
 	brokenEnd         int
 	infraErrStart     int
 	infraErrEnd       int
-	reportType        crash.Type
+	// Range of commits for which the kernel build fails with build.InfraError.
+	buildInfraErrStart int
+	buildInfraErrEnd   int
+	reportType         crash.Type
 	// Range of commits that result in the same kernel binary signature.
 	sameBinaryStart int
 	sameBinaryEnd   int
@@ -684,6 +694,16 @@ var bisectionTests = []BisectionTest{
 		introduced:    "602",
 	},
 	{
+		name:               "cause-build-infra-problems",
+		startCommit:        905,
+		expectRep:          false,
+		expectErr:          true,
+		expectErrType:      &build.InfraError{},
+		buildInfraErrStart: 600,
+		buildInfraErrEnd:   800,
+		introduced:         "602",
+	},
+	{
 		name:              "fix-cross-tree",
 		fix:               true,
 		startCommit:       851,
@@ -729,6 +749,9 @@ var bisectionTests = []BisectionTest{
 }
 
 func TestBisectionResults(t *testing.T) {
+	if testutil.RaceEnabled {
+		t.Skip("too slow under race detector")
+	}
 	t.Parallel()
 	// Creating new repos takes majority of the test time,
 	// so we reuse them across tests.

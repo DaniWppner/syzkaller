@@ -74,6 +74,8 @@ type GlobalConfig struct {
 	// This bucket is used by the dashboard API handlers.
 	// Configure bucket items auto deletion. Uploaded data will not be deleted by dashboard.
 	UploadBucket string
+	// HMAC signing key for CSRF tokens in web UI forms.
+	CSRFSecret string
 }
 
 type PerInboxConfig struct {
@@ -144,15 +146,32 @@ type Config struct {
 	Coverage *CoverageConfig
 	// Reproducers export path.
 	ReproExportPath string
+	// If set, user-initiated patch testing requests are rejected for all reporting stages
+	// of the namespace (unless overridden by Reporting.DisableTestCommand).
+	DisableTestCommand *DisableTestCommandConfig
+}
+
+// DisableTestCommandConfig describes how user-initiated patch testing requests
+// (#syz test commands and the external reporting API) are rejected.
+// Internally generated test jobs (e.g. repro retesting) are not affected.
+type DisableTestCommandConfig struct {
+	// The reply sent to the user. If empty, the requests are silently ignored.
+	Message string
 }
 
 type AIConfig struct {
 	// Whether to upload generated patches to gerrit.
 	UploadPatchesToGerrit bool
 	// Whether to automatically create C reproducer generation jobs for eligible bugs.
-	AutoReproC   bool
-	Stages       []AIPatchStageConfig
-	SecurityPrio func(*Bug, ai.AssessmentSecurityOutputs) BugPrio `json:"-"`
+	AutoReproC bool
+	// AI patch reporting stages. All of them are considered public, so patches are generated
+	// and reported only for public bugs (see canPatchBug).
+	Stages []AIPatchStageConfig
+	// If set, patching jobs are created automatically for the bugs it returns true for.
+	// Only public open bugs that still reproduce and don't have a fix are considered (see canAutoPatchBug).
+	AutoPatch func(*Bug) bool `json:"-"`
+	// SecurityAssessment maps the results of the security assessment workflow to bug labels.
+	SecurityAssessment func(*Bug, ai.AssessmentSecurityOutputs) SecurityAssessmentLabels `json:"-"`
 
 	// Emails or domains allowed to execute external AI commands (#syz upstream, reject, etc).
 	AllowedCommandAuthors []string
@@ -161,6 +180,16 @@ type AIConfig struct {
 	BaseRepository string
 	BaseBranch     string
 	BaseCommit     string
+}
+
+// SecurityAssessmentLabels holds the bug labels derived from the security assessment results.
+// Empty values mean that the corresponding labels are not changed.
+// Labels that were manually set by users are never overwritten.
+type SecurityAssessmentLabels struct {
+	Prio BugPrio
+	// Route is only set once and is never overwritten by subsequent assessments
+	// or unset if the assessment job is marked as incorrect.
+	Route string
 }
 
 // AIPatchStageConfig describes a single stage in the AI patch reporting pipeline.
@@ -374,8 +403,9 @@ type Reporting struct {
 	DailyLimit int
 	// Upstream reports into next reporting after this period.
 	Embargo time.Duration
-	// SubsystemEmbargo overrides/customizes the embargo duration for specific subsystems.
-	SubsystemEmbargo map[string]time.Duration
+	// EmbargoFunc, if set, determines the embargo for each bug individually (Embargo must be 0 then).
+	// Returning 0 means the bug is never upstreamed automatically.
+	EmbargoFunc func(bug *Bug) time.Duration `json:"-"`
 	// Type of reporting and its configuration.
 	// The app has one built-in type, EmailConfig, which reports bugs by email.
 	// The user can implement other types to attach to external reporting systems (e.g. Bugzilla).
@@ -384,6 +414,12 @@ type Reporting struct {
 	// The value is the string that will be included in the notification message.
 	// Notifications will only be sent for automatically assigned labels.
 	Labels map[string]string
+	// If set, user-initiated patch testing requests for bugs in this reporting stage
+	// are rejected and the #syz test command is not advertised in the reports.
+	// The setting applies to the requests addressed to this stage's reports
+	// (requests to the already closed stages are rejected anyway).
+	// Takes precedence over Config.DisableTestCommand.
+	DisableTestCommand *DisableTestCommandConfig
 	// Set for all but last reporting stages.
 	moderation bool
 }
@@ -420,6 +456,9 @@ type KernelRepo struct {
 	DetectMissingBackports bool
 	// Append this string to the config file before running reproducers on this tree.
 	AppendConfig string
+	// The tree is regularly rebased rather than accumulates commits (e.g. linux-next),
+	// so the commits that crashes happened on do not stay in its history.
+	Rebased bool
 }
 
 type KernelRepoLink struct {
@@ -488,23 +527,20 @@ func (cfg *Config) ReportingByName(name string) *Reporting {
 	return nil
 }
 
+// testCommandDisabled returns non-nil if user-initiated patch testing is disabled
+// for bugs in the specified reporting stage.
+func (cfg *Config) testCommandDisabled(reportingName string) *DisableTestCommandConfig {
+	if reporting := cfg.ReportingByName(reportingName); reporting != nil && reporting.DisableTestCommand != nil {
+		return reporting.DisableTestCommand
+	}
+	return cfg.DisableTestCommand
+}
+
 func (reporting *Reporting) EmbargoForBug(bug *Bug) time.Duration {
-	if len(reporting.SubsystemEmbargo) == 0 {
-		return reporting.Embargo
+	if reporting.EmbargoFunc != nil {
+		return reporting.EmbargoFunc(bug)
 	}
-	subsystems := bug.LabelValues(SubsystemLabel)
-	if len(subsystems) == 0 {
-		return reporting.Embargo
-	}
-	var maxEmbargo time.Duration
-	for _, sub := range subsystems {
-		embargo, ok := reporting.SubsystemEmbargo[sub.Value]
-		if !ok {
-			embargo = reporting.Embargo
-		}
-		maxEmbargo = max(maxEmbargo, embargo)
-	}
-	return maxEmbargo
+	return reporting.Embargo
 }
 
 // configDontUse holds the configuration object that is installed either by tests
@@ -598,6 +634,9 @@ func checkConfig(cfg *GlobalConfig) {
 	}
 	if cfg.Namespaces[cfg.DungeonNamespace] == nil {
 		panic(fmt.Sprintf("dungeon namespace %q is not found", cfg.DungeonNamespace))
+	}
+	if len(cfg.CSRFSecret) < csrfMinSecretLen {
+		panic(fmt.Sprintf("CSRFSecret must be at least %d bytes", csrfMinSecretLen))
 	}
 	var allNamespaces []string
 	for ns, nsCfg := range cfg.Namespaces {
@@ -734,6 +773,10 @@ func checkNamespace(ns string, cfg *Config, namespaces, clientNames map[string]b
 	}
 	if cfg.AI != nil {
 		checkAIConfig(ns, cfg.AI)
+		if aiPatchesPublished(cfg.AI) && cfg.AccessLevel != AccessPublic {
+			// Published AI patches are public, they would disclose the bugs.
+			panic(fmt.Sprintf("%v: publishing AI patches is only supported in public namespaces", ns))
+		}
 	}
 	checkKernelRepos(ns, cfg, cfg.Repos)
 	checkNamespaceReporting(ns, cfg)
@@ -764,9 +807,12 @@ func checkAIConfig(ns string, cfg *AIConfig) {
 			cfg.Stages[i].IterationDebounce = 30 * time.Minute
 		}
 	}
-	if cfg.SecurityPrio == nil {
-		cfg.SecurityPrio = func(*Bug, ai.AssessmentSecurityOutputs) BugPrio {
-			return "" // don't apply any security labels
+	if cfg.AutoPatch != nil && len(cfg.Stages) == 0 {
+		panic(fmt.Sprintf("%v: AutoPatch requires AI reporting stages, otherwise nobody sees the patches", ns))
+	}
+	if cfg.SecurityAssessment == nil {
+		cfg.SecurityAssessment = func(*Bug, ai.AssessmentSecurityOutputs) SecurityAssessmentLabels {
+			return SecurityAssessmentLabels{} // don't apply any security labels
 		}
 	}
 }
@@ -898,23 +944,25 @@ func checkNamespaceReporting(ns string, cfg *Config) {
 			reporting.DisplayTitle = reporting.Name
 		}
 		reporting.moderation = ri < len(cfg.Reporting)-1
-		if !reporting.moderation && (reporting.Embargo != 0 || len(reporting.SubsystemEmbargo) > 0) {
+		if !reporting.moderation && (reporting.Embargo != 0 || reporting.EmbargoFunc != nil) {
 			panic(fmt.Sprintf("embargo in the last reporting %v", reporting.Name))
 		}
 		if reporting.Embargo < 0 {
 			panic(fmt.Sprintf("negative embargo %v in %v", reporting.Embargo, reporting.Name))
 		}
-		for sub, embargo := range reporting.SubsystemEmbargo {
-			if embargo <= 0 {
-				panic(fmt.Sprintf("non-positive embargo %v for subsystem %q in reporting %q", embargo, sub, reporting.Name))
-			}
-			if cfg.Subsystems.Service != nil && cfg.Subsystems.Service.ByName(sub) == nil {
-				panic(fmt.Sprintf("unknown subsystem %q in reporting %q embargo", sub, reporting.Name))
-			}
+		if reporting.Embargo != 0 && reporting.EmbargoFunc != nil {
+			panic(fmt.Sprintf("both Embargo and EmbargoFunc are set in %v", reporting.Name))
 		}
 		checkConfigAccessLevel(&reporting.AccessLevel, parentAccessLevel,
 			fmt.Sprintf("reporting %q/%q", ns, reporting.Name))
 		parentAccessLevel = reporting.AccessLevel
+		for label := range reporting.Labels {
+			labelType, _ := splitLabel(label)
+			if labelAccessLevel(labelType) > reporting.AccessLevel {
+				panic(fmt.Sprintf("reporting %q/%q: label %q is not visible at the reporting access level",
+					ns, reporting.Name, label))
+			}
+		}
 		if reporting.DailyLimit < 0 || reporting.DailyLimit > 1000 {
 			panic(fmt.Sprintf("reporting %v: bad daily limit %v", reporting.Name, reporting.DailyLimit))
 		}

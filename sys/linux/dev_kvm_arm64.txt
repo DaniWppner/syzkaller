@@ -11,20 +11,45 @@ include <linux/arm-smccc.h>
 include <uapi/linux/psci.h>
 include <asm/kvm.h>
 
+kvm_regs$arm64 {
+	regs	user_pt_regs
+	sp_el1	int64
+	elr_el1	int64
+	spsr	array[int64, 5]
+	fp_regs	user_fpsimd_state
+}
+
+user_pt_regs {
+	regs	array[int64, 31]
+	sp	int64
+	pc	int64
+	pstate	int64
+}
+
+user_fpsimd_state {
+	vregs		array[int64, 64]
+	fpsr		int32
+	fpcr		int32
+	__reserved	array[int32, 2]
+} [align[16]]
+
 # kvm_syz_vm is a VM handler used by syzos-related pseudo-syscalls. It is actually an opaque pointer under the hood.
 resource kvm_syz_vm$arm64[int64]
 
 # Map the given memory into the VM and set up syzos there.
-syz_kvm_setup_syzos_vm$arm64(fd fd_kvmvm, usermem vma[1024]) kvm_syz_vm$arm64
+# Higher timeout: zeroes guest memory and registers multiple memslots under the hood.
+syz_kvm_setup_syzos_vm$arm64(fd fd_kvmvm, usermem vma[1024]) kvm_syz_vm$arm64 (timeout[1000])
 
 # Create a VCPU inside a kvm_syz_vm VM.
 # Prohibit flattening the input arguments, so that it is easier to reason about them.
-syz_kvm_add_vcpu$arm64(vm kvm_syz_vm$arm64, text ptr[in, kvm_text_arm64], opts ptr[in, array[kvm_setup_opt_arm64, 1]], nopt len[opts]) fd_kvmcpu (no_squash)
+# Higher timeout: creates a vCPU and performs multiple setup ioctls under the hood.
+syz_kvm_add_vcpu$arm64(vm kvm_syz_vm$arm64, text ptr[in, kvm_text_arm64], opts ptr[in, array[kvm_setup_opt_arm64, 1]], nopt len[opts]) fd_kvmcpu (no_squash, timeout[500])
 
 kvm_num_irqs = 32, 64, 128, 256, 512
 
 # Set up the VGICv3 IRQ controller inside a VM.
-syz_kvm_vgic_v3_setup(fd fd_kvmvm, ncpus intptr[0:4], nirqs flags[kvm_num_irqs]) fd_kvmdev
+# Higher timeout: creates and initializes the VGICv3 device across multiple ioctls under the hood.
+syz_kvm_vgic_v3_setup(fd fd_kvmvm, ncpus intptr[0:4], nirqs flags[kvm_num_irqs]) fd_kvmdev (timeout[500])
 
 # Test assertions, will not be used by the fuzzer.
 syz_kvm_assert_syzos_uexit$arm64(cpufd fd_kvmcpu, run kvm_run_ptr, exitcode int64) (no_generate)
@@ -32,7 +57,8 @@ syz_kvm_assert_reg$arm64(fd fd_kvmcpu, reg int64, value int64) (no_generate)
 syz_kvm_assert_syzos_kvm_exit$arm64(run kvm_run_ptr, exitcode int64) (no_generate)
 
 # Old-style way to set up a CPU inside a KVM VM.
-syz_kvm_setup_cpu$arm64(fd fd_kvmvm, cpufd fd_kvmcpu, usermem vma[1024], text ptr[in, array[kvm_text_arm64, 1]], ntext len[text], flags const[0], opts ptr[in, array[kvm_setup_opt_arm64, 1]], nopt len[opts])
+# Higher timeout: zeroes guest memory, registers multiple memslots, and configures the vCPU under the hood.
+syz_kvm_setup_cpu$arm64(fd fd_kvmvm, cpufd fd_kvmcpu, usermem vma[1024], text ptr[in, array[kvm_text_arm64, 1]], ntext len[text], flags const[0], opts ptr[in, array[kvm_setup_opt_arm64, 1]], nopt len[opts]) (timeout[1000])
 
 kvm_setup_opt_arm64 [
 # unions need at least 2 fields, but we have only 1 now, but we want to have it as union for future extention
@@ -58,14 +84,27 @@ kvm_arm_device_addr {
 	addr	flags[kvm_guest_addrs, int64]
 }
 
+# Architectural DBGBCR<n>_EL1 and DBGWCR<n>_EL1 control bits (Arm ARM D24.2):
+# - bit 0: E (enable)
+# - bits 2:1: PMC/PAC (privilege mode control: 0b01 = EL1, 0b10 = EL0, 0b11 = EL0/EL1)
+# - bits 4:3 (DBGWCR): LSC (load = 0x8, store = 0x10, both = 0x18)
+# - bits 12:5: BAS (byte address select: 0x20 = 1B for DBGWCR, 0x1e0 = 4B, 0x1fe0 = 8B)
+# - bit 13: HMC (EL2), bit 20: WT/BT (linked), bits 23:20 (DBGBCR): BT (context match = 0x300000)
+# - bits 28:24 (DBGWCR): MASK (address mask, e.g. 0xc000000 = 4 KiB page)
+kvm_dbg_bcr_arm64 = 0x1, 0x2, 0x4, 0x6, 0x1e0, 0x1fe0, 0x2000, 0x100000, 0x300000
+kvm_dbg_wcr_arm64 = 0x1, 0x2, 0x4, 0x6, 0x8, 0x10, 0x18, 0x20, 0x1e0, 0x1fe0, 0x2000, 0x100000, 0xc000000
+
 kvm_guest_debug_arch_arm64 {
-	dbg_bcr	array[int64, 16]
-	dbg_bvr	array[int64, 16]
-	dbg_wcr	array[int64, 16]
-	dbg_wvr	array[int64, 16]
+	dbg_bcr	array[flags[kvm_dbg_bcr_arm64, int64], 16]
+	dbg_bvr	array[flags[kvm_guest_addrs, int64], 16]
+	dbg_wcr	array[flags[kvm_dbg_wcr_arm64, int64], 16]
+	dbg_wvr	array[flags[kvm_guest_addrs, int64], 16]
 }
 
 ioctl$KVM_SET_GUEST_DEBUG_arm64(fd fd_kvmcpu, cmd const[KVM_SET_GUEST_DEBUG], arg ptr[in, kvm_guest_debug[kvm_guest_debug_arch_arm64]])
+
+ioctl$KVM_GET_REGS_arm64(fd fd_kvmcpu, cmd const[KVM_GET_REGS], arg ptr[out, kvm_regs$arm64])
+ioctl$KVM_SET_REGS_arm64(fd fd_kvmcpu, cmd const[KVM_SET_REGS], arg ptr[in, kvm_regs$arm64])
 
 ioctl$KVM_ARM_VCPU_INIT(fd fd_kvmcpu, cmd const[KVM_ARM_VCPU_INIT], arg ptr[in, kvm_vcpu_init])
 ioctl$KVM_ARM_PREFERRED_TARGET(fd fd_kvmcpu, cmd const[KVM_ARM_PREFERRED_TARGET], arg ptr[out, kvm_vcpu_init])
@@ -73,6 +112,24 @@ ioctl$KVM_ARM_PREFERRED_TARGET(fd fd_kvmcpu, cmd const[KVM_ARM_PREFERRED_TARGET]
 ioctl$KVM_ARM_VCPU_FINALIZE(fd fd_kvmcpu, cmd const[KVM_ARM_VCPU_FINALIZE], arg ptr[in, flags[kvm_vcpu_features_arm64, int32]])
 ioctl$KVM_ARM_SET_DEVICE_ADDR(fd fd_kvmcpu, cmd const[KVM_ARM_SET_DEVICE_ADDR], arg ptr[in, kvm_arm_device_addr])
 ioctl$KVM_ARM_SET_COUNTER_OFFSET(fd fd_kvmvm, cmd const[KVM_ARM_SET_COUNTER_OFFSET], arg ptr[in, kvm_arm_counter_offset])
+ioctl$KVM_ARM_MTE_COPY_TAGS(fd fd_kvmvm, cmd const[KVM_ARM_MTE_COPY_TAGS], arg ptr[in, kvm_arm_copy_mte_tags])
+ioctl$KVM_ARM_GET_REG_WRITABLE_MASKS(fd fd_kvmvm, cmd const[KVM_ARM_GET_REG_WRITABLE_MASKS], arg ptr[in, reg_mask_range])
+
+kvm_arm_mte_copy_flags = KVM_ARM_TAGS_TO_GUEST, KVM_ARM_TAGS_FROM_GUEST
+
+kvm_arm_copy_mte_tags {
+	guest_ipa	flags[kvm_guest_addrs, int64]
+	length		flags[kvm_guest_addr_size, int64]
+	addr		vma64
+	flags		flags[kvm_arm_mte_copy_flags, int64]
+	reserved	array[const[0, int64], 2]
+}
+
+reg_mask_range {
+	addr		ptr64[out, array[int64, KVM_ARM_FEATURE_ID_RANGE_SIZE]]
+	range		const[KVM_ARM_FEATURE_ID_RANGE, int32]
+	reserved	array[const[0, int32], 13]
+}
 
 # ARM-specific VM capabilities.
 ioctl$KVM_CAP_ARM_MTE(fd fd_kvmvm, cmd const[KVM_ENABLE_CAP], arg ptr[in, kvm_enable_cap[KVM_CAP_ARM_MTE, void]])
@@ -80,6 +137,9 @@ ioctl$KVM_CAP_ARM_USER_IRQ(fd fd_kvmvm, cmd const[KVM_ENABLE_CAP], arg ptr[in, k
 ioctl$KVM_CAP_ARM_INJECT_SERROR_ESR(fd fd_kvmvm, cmd const[KVM_ENABLE_CAP], arg ptr[in, kvm_enable_cap[KVM_CAP_ARM_INJECT_SERROR_ESR, void]])
 ioctl$KVM_CAP_ARM_SYSTEM_SUSPEND(fd fd_kvmvm, cmd const[KVM_ENABLE_CAP], arg ptr[in, kvm_enable_cap[KVM_CAP_ARM_SYSTEM_SUSPEND, void]])
 ioctl$KVM_CAP_ARM_EAGER_SPLIT_CHUNK_SIZE(fd fd_kvmvm, cmd const[KVM_ENABLE_CAP], arg ptr[in, kvm_enable_cap[KVM_CAP_ARM_EAGER_SPLIT_CHUNK_SIZE, int64]])
+ioctl$KVM_CAP_ARM_NISV_TO_USER(fd fd_kvmvm, cmd const[KVM_ENABLE_CAP], arg ptr[in, kvm_enable_cap[KVM_CAP_ARM_NISV_TO_USER, void]])
+ioctl$KVM_CAP_ARM_WRITABLE_IMP_ID_REGS(fd fd_kvmvm, cmd const[KVM_ENABLE_CAP], arg ptr[in, kvm_enable_cap[KVM_CAP_ARM_WRITABLE_IMP_ID_REGS, void]])
+ioctl$KVM_CAP_ARM_SEA_TO_USER(fd fd_kvmvm, cmd const[KVM_ENABLE_CAP], arg ptr[in, kvm_enable_cap[KVM_CAP_ARM_SEA_TO_USER, void]])
 
 # syz_kvm_setup_cpu$arm64 takes the same feature bitmap as ioctl$KVM_ARM_VCPU_INIT.
 kvm_setup_opt_feature {
@@ -96,8 +156,10 @@ define KVM_ARM_VCPU_PTRAUTH_ADDRESS_BIT	(1 << KVM_ARM_VCPU_PTRAUTH_ADDRESS)
 define KVM_ARM_VCPU_PTRAUTH_GENERIC_BIT	(1 << KVM_ARM_VCPU_PTRAUTH_GENERIC)
 define KVM_ARM_VCPU_SVE_BIT	(1 << KVM_ARM_VCPU_SVE)
 define KVM_ARM_VCPU_HAS_EL2_BIT	(1 << KVM_ARM_VCPU_HAS_EL2)
-kvm_vcpu_features_arm64 = KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_EL1_32BIT, KVM_ARM_VCPU_PSCI_0_2, KVM_ARM_VCPU_PMU_V3, KVM_ARM_VCPU_PTRAUTH_ADDRESS, KVM_ARM_VCPU_PTRAUTH_GENERIC, KVM_ARM_VCPU_SVE, KVM_ARM_VCPU_HAS_EL2
-kvm_vcpu_feature_bits_arm64 = KVM_ARM_VCPU_POWER_OFF_BIT, KVM_ARM_VCPU_EL1_32BIT_BIT, KVM_ARM_VCPU_PSCI_0_2_BIT, KVM_ARM_VCPU_PMU_V3_BIT, KVM_ARM_VCPU_PTRAUTH_ADDRESS_BIT, KVM_ARM_VCPU_PTRAUTH_GENERIC_BIT, KVM_ARM_VCPU_SVE_BIT, KVM_ARM_VCPU_HAS_EL2_BIT
+define KVM_ARM_VCPU_HAS_EL2_E2H0_BIT	(1 << KVM_ARM_VCPU_HAS_EL2_E2H0)
+define KVM_ARM_VCPU_PMU_V3_STRICT_BIT	(1 << KVM_ARM_VCPU_PMU_V3_STRICT)
+kvm_vcpu_features_arm64 = KVM_ARM_VCPU_POWER_OFF, KVM_ARM_VCPU_EL1_32BIT, KVM_ARM_VCPU_PSCI_0_2, KVM_ARM_VCPU_PMU_V3, KVM_ARM_VCPU_PTRAUTH_ADDRESS, KVM_ARM_VCPU_PTRAUTH_GENERIC, KVM_ARM_VCPU_SVE, KVM_ARM_VCPU_HAS_EL2, KVM_ARM_VCPU_HAS_EL2_E2H0, KVM_ARM_VCPU_PMU_V3_STRICT
+kvm_vcpu_feature_bits_arm64 = KVM_ARM_VCPU_POWER_OFF_BIT, KVM_ARM_VCPU_EL1_32BIT_BIT, KVM_ARM_VCPU_PSCI_0_2_BIT, KVM_ARM_VCPU_PMU_V3_BIT, KVM_ARM_VCPU_PTRAUTH_ADDRESS_BIT, KVM_ARM_VCPU_PTRAUTH_GENERIC_BIT, KVM_ARM_VCPU_SVE_BIT, KVM_ARM_VCPU_HAS_EL2_BIT, KVM_ARM_VCPU_HAS_EL2_E2H0_BIT, KVM_ARM_VCPU_PMU_V3_STRICT_BIT
 
 # Unlike on other architectures, ARM64 text is a sequence of commands, each starting with
 # the call number and the command length.
@@ -140,7 +202,7 @@ syzos_api_smccc {
 
 syzos_api_irq_setup {
 	nr_cpus	int32[0:4]
-	nr_spis	int32[0:987]
+	nr_spis	int32[0:988]
 }
 
 syzos_memwrite_len = 1, 2, 4, 8
@@ -180,11 +242,11 @@ gits_commands = GITS_CMD_MAPD, GITS_CMD_MAPC, GITS_CMD_MAPTI, GITS_CMD_MAPI, GIT
 syzos_api_its_send_cmd {
 	type	flags[gits_commands, int8]
 	valid	int8[0:1]
-	cpuid	int32[0:4]
-	devid	int32[0:16]
+	cpuid	int32[0:3]
+	devid	int32[0:15]
 	eventid	int32
 	intid	int32
-	cpuid2	int32[0:4]
+	cpuid2	int32[0:3]
 } [packed]
 
 kvm_vgic_gicd_regs = GICD_CTLR, GICD_TYPER, GICD_IIDR, GICD_TYPER2, GICD_STATUSR, GICD_SETSPI_NSR, GICD_CLRSPI_NSR, GICD_SETSPI_SR, GICD_CLRSPI_SR, GICD_IGROUPR, GICD_ISENABLER, GICD_ICENABLER, GICD_ISPENDR, GICD_ICPENDR, GICD_ISACTIVER, GICD_ICACTIVER, GICD_IPRIORITYR, GICD_ICFGR, GICD_IGRPMODR, GICD_NSACR, GICD_IGROUPRnE, GICD_ISENABLERnE, GICD_ICENABLERnE, GICD_ISPENDRnE, GICD_ICPENDRnE, GICD_ISACTIVERnE, GICD_ICACTIVERnE, GICD_IPRIORITYRnE, GICD_ICFGRnE, GICD_IROUTER, GICD_IROUTERnE, GICD_IDREGS, GICD_PIDR2, GICD_ITARGETSR, GICD_SGIR, GICD_CPENDSGIR, GICD_SPENDSGIR

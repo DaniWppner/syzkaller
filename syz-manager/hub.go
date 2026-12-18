@@ -43,6 +43,7 @@ func (mgr *Manager) hubSyncLoop(keyGet keyGetter, enabledSyscalls map[*prog.Sysc
 	hc := &HubConnector{
 		mgr:           mgr,
 		cfg:           mgr.cfg,
+		webAddr:       publicWebAddr(mgr.cfg),
 		target:        mgr.target,
 		domain:        mgr.cfg.TargetOS + "/" + mgr.cfg.HubDomain,
 		enabledCalls:  enabledSyscalls,
@@ -57,8 +58,10 @@ func (mgr *Manager) hubSyncLoop(keyGet keyGetter, enabledSyscalls map[*prog.Sysc
 		statRecvRepro:     stat.New("hub recv repro", "", stat.Graph("hub repros")),
 		statRecvReproDrop: stat.New("hub recv repro drop", "", stat.NoGraph),
 	}
-	if mgr.cfg.Reproduce && mgr.dash != nil {
+	if mgr.cfg.Reproduce && mgr.dash != nil && mgr.cfg.ReproduceOnlyRe == nil {
 		// Request reproducers from hub only if there is nothing else to reproduce.
+		// Hub repros carry no title, so with reproduce_only set they'd always be
+		// filtered out — don't request them.
 		hc.needMoreRepros = mgr.reproLoop.Empty
 	}
 	hc.loop()
@@ -67,6 +70,7 @@ func (mgr *Manager) hubSyncLoop(keyGet keyGetter, enabledSyscalls map[*prog.Sysc
 type HubConnector struct {
 	mgr            HubManagerView
 	cfg            *mgrconfig.Config
+	webAddr        string
 	target         *prog.Target
 	domain         string
 	enabledCalls   map[*prog.Syscall]bool
@@ -151,16 +155,15 @@ func (hc *HubConnector) connect(corpus []*corpus.Item) (*rpctype.RPCClient, erro
 	if err != nil {
 		return nil, err
 	}
-	hub, err := rpctype.NewRPCClient(hc.cfg.HubAddr)
+	hub, err := rpctype.NewRPCClient(hc.cfg.HubAddr, hc.cfg.HubClient, key, hc.cfg.Name)
 	if err != nil {
 		return nil, err
 	}
-	http := publicWebAddr(hc.cfg.HTTP)
 	a := &rpctype.HubConnectArgs{
 		Client:  hc.cfg.HubClient,
 		Key:     key,
 		Manager: hc.cfg.Name,
-		HTTP:    http,
+		HTTP:    hc.webAddr,
 		Domain:  hc.domain,
 		Fresh:   hc.fresh,
 	}
@@ -184,7 +187,11 @@ func (hc *HubConnector) connect(corpus []*corpus.Item) (*rpctype.RPCClient, erro
 	if err != nil {
 		return nil, err
 	}
-	hub, err = rpctype.NewRPCClient(hc.cfg.HubAddr)
+	key, err = hc.keyGet()
+	if err != nil {
+		return nil, err
+	}
+	hub, err = rpctype.NewRPCClient(hc.cfg.HubAddr, hc.cfg.HubClient, key, hc.cfg.Name)
 	if err != nil {
 		return nil, err
 	}

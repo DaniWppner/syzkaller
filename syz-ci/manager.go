@@ -18,12 +18,13 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/syzkaller/dashboard/dashapi"
-	"github.com/google/syzkaller/pkg/asset"
+	"github.com/google/syzkaller/pkg/asset/storage"
 	"github.com/google/syzkaller/pkg/build"
 	"github.com/google/syzkaller/pkg/config"
 	"github.com/google/syzkaller/pkg/cover"
@@ -91,7 +92,7 @@ type Manager struct {
 	cmd            *ManagerCmd
 	dash           ManagerDashapi
 	debugStorage   bool
-	storage        *asset.Storage
+	storage        *storage.Storage
 	debug          bool
 	lastBuild      *dashapi.Build
 	buildFailed    bool
@@ -108,8 +109,7 @@ type ManagerDashapi interface {
 	UploadCommits(commits []dashapi.Commit) error
 }
 
-func createManager(cfg *Config, mgrcfg *ManagerConfig, debug bool) (*Manager, error) {
-	dir := osutil.Abs(filepath.Join("managers", mgrcfg.Name))
+func createManager(dir string, cfg *Config, mgrcfg *ManagerConfig, debug bool) (*Manager, error) {
 	err := osutil.MkdirAll(dir)
 	if err != nil {
 		log.Fatal(err)
@@ -125,9 +125,9 @@ func createManager(cfg *Config, mgrcfg *ManagerConfig, debug bool) (*Manager, er
 			return nil, err
 		}
 	}
-	var assetStorage *asset.Storage
+	var assetStorage *storage.Storage
 	if !cfg.AssetStorage.IsEmpty() {
-		assetStorage, err = asset.StorageFromConfig(cfg.AssetStorage, dash)
+		assetStorage, err = storage.StorageFromConfig(cfg.AssetStorage, dash)
 		if err != nil {
 			log.Fatalf("failed to create asset storage: %v", err)
 		}
@@ -187,6 +187,16 @@ func (mgr *Manager) loop(ctx context.Context) {
 	lastCommit := ""
 	nextBuildTime := time.Now()
 	var managerRestartTime, artifactUploadTime, benchUploadTime time.Time
+	restart := func(info *BuildInfo) {
+		managerRestartTime = info.Time
+		mgr.restartManager()
+		if mgr.cmd != nil {
+			artifactUploadTime = time.Now().Add(fuzzingMinutesBeforeCover * time.Minute)
+		} else {
+			// Cancel any pending upload since the manager is not running.
+			artifactUploadTime = time.Time{}
+		}
+	}
 	latestInfo := mgr.checkLatest()
 	if latestInfo != nil && time.Since(latestInfo.Time) < kernelRebuildPeriod/2 &&
 		mgr.managercfg.TargetOS != targets.Fuchsia {
@@ -195,9 +205,8 @@ func (mgr *Manager) loop(ctx context.Context) {
 		// Fuchsia is a special case: it builds with syz-executor, so if we just updated syzkaller, we need
 		// to rebuild fuchsia as well.
 		log.Logf(0, "%v: using latest image built on %v", mgr.name, latestInfo.KernelCommit)
-		managerRestartTime = latestInfo.Time
 		nextBuildTime = time.Now().Add(kernelRebuildPeriod)
-		mgr.restartManager()
+		restart(latestInfo)
 	} else if latestInfo != nil {
 		log.Logf(0, "%v: latest image is on %v", mgr.name, latestInfo.KernelCommit)
 	}
@@ -245,11 +254,7 @@ loop:
 		}
 
 		if latestInfo != nil && (latestInfo.Time != managerRestartTime || mgr.cmd == nil) {
-			managerRestartTime = latestInfo.Time
-			mgr.restartManager()
-			if mgr.cmd != nil {
-				artifactUploadTime = time.Now().Add(fuzzingMinutesBeforeCover * time.Minute)
-			}
+			restart(latestInfo)
 		}
 
 		select {
@@ -365,6 +370,17 @@ func (mgr *Manager) createBuildInfo(kernelCommit *vcs.Commit, compilerID string)
 	}
 }
 
+// isBuildInfraError returns true if the kernel build failed because of the infrastructure
+// (host tooling, build VMs, etc.) rather than because of the kernel itself.
+// pkg/build and pkg/bisect return both build.InfraError values and pointers.
+func isBuildInfraError(err error) bool {
+	if _, ok := errors.AsType[build.InfraError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*build.InfraError](err)
+	return ok
+}
+
 func (mgr *Manager) build(kernelCommit *vcs.Commit) error {
 	// We first form the whole image in tmp dir and then rename it to latest.
 	tmpDir := mgr.latestDir + ".tmp"
@@ -385,11 +401,13 @@ func (mgr *Manager) build(kernelCommit *vcs.Commit) error {
 		Linker:       mgr.mgrcfg.Linker,
 		Ccache:       mgr.mgrcfg.Ccache,
 		UserspaceDir: mgr.mgrcfg.Userspace,
+		BuilderImage: mgr.mgrcfg.KernelBuilderImage,
 		CmdlineFile:  mgr.mgrcfg.KernelCmdline,
 		SysctlFile:   mgr.mgrcfg.KernelSysctl,
 		Config:       mgr.configData,
 		Build:        mgr.mgrcfg.Build,
 		BuildCPUs:    mgr.cfg.BuildCPUs,
+		Env:          mgr.mgrcfg.KernelBuildEnv,
 	}
 	details, err := build.Image(params)
 	info := mgr.createBuildInfo(kernelCommit, details.CompilerID)
@@ -407,7 +425,9 @@ func (mgr *Manager) build(kernelCommit *vcs.Commit) error {
 		case errors.As(err, &verboseError):
 			rep.Report = []byte(verboseError.Error())
 			rep.Output = verboseError.Output
-		case errors.As(err, &build.InfraError{}):
+		case isBuildInfraError(err):
+			// Infrastructure problems (host tooling, build VMs, etc.) are not
+			// attributed to the kernel and are not reported to the dashboard.
 			return err
 		default:
 			rep.Report = []byte(err.Error())
@@ -600,16 +620,14 @@ func (mgr *Manager) createTestConfig(imageDir string, info *BuildInfo) (*mgrconf
 
 // disable strace on all syz-ci jobs.
 func (mgr *Manager) jobConfig() *mgrconfig.Config {
-	mgrcfg := new(mgrconfig.Config)
-	*mgrcfg = *mgr.managercfg
+	mgrcfg := new(*mgr.managercfg)
 	mgrcfg.StraceBin = ""
 	mgrcfg.StraceBinOnTarget = false
 	return mgrcfg
 }
 
 func (mgr *Manager) writeConfig(buildTag string) (string, error) {
-	mgrcfg := new(mgrconfig.Config)
-	*mgrcfg = *mgr.managercfg
+	mgrcfg := new(*mgr.managercfg)
 
 	if mgr.dash != nil {
 		mgrcfg.DashboardClient = mgr.mgrcfg.DashboardClient
@@ -717,6 +735,7 @@ func (mgr *Manager) createDashboardBuild(info *BuildInfo, imageDir, typ string) 
 		KernelCommitTitle:   info.KernelCommitTitle,
 		KernelCommitDate:    info.KernelCommitDate,
 		KernelConfig:        kernelConfig,
+		BuildEnv:            extractBuildEnv(mgr.managercfg),
 	}
 	return build, nil
 }
@@ -792,9 +811,10 @@ func (mgr *Manager) uploadBuildAssets(buildInfo *dashapi.Build, assetFolder stri
 		return nil, fmt.Errorf("asset storage is not configured")
 	}
 	type pendingAsset struct {
-		path      string
-		assetType dashapi.AssetType
-		name      string
+		path              string
+		assetType         dashapi.AssetType
+		name              string
+		alreadyCompressed bool
 	}
 	pending := []pendingAsset{}
 	kernelFile := filepath.Join(assetFolder, "kernel")
@@ -803,18 +823,31 @@ func (mgr *Manager) uploadBuildAssets(buildInfo *dashapi.Build, assetFolder stri
 		if buildInfo.OS == targets.Linux {
 			fileName = path.Base(build.LinuxKernelImage(buildInfo.Arch))
 		}
-		pending = append(pending, pendingAsset{kernelFile, dashapi.KernelImage, fileName})
+		pending = append(pending, pendingAsset{
+			path:      kernelFile,
+			assetType: dashapi.KernelImage,
+			name:      fileName,
+		})
 	}
 	imageFile := filepath.Join(assetFolder, "image")
 	if osutil.IsExist(imageFile) {
-		if mgr.managercfg.Type == "qemu" {
+		switch mgr.managercfg.Type {
+		case "qemu":
 			// For qemu we currently use non-bootable disk images.
 			pending = append(pending, pendingAsset{
 				path:      imageFile,
 				assetType: dashapi.NonBootableDisk,
 				name:      "non_bootable_disk.raw",
 			})
-		} else {
+		case targets.GVisor:
+			// For gVisor the image is the gVisor release tarball.
+			pending = append(pending, pendingAsset{
+				path:              imageFile,
+				assetType:         dashapi.BootableDisk,
+				name:              "gvisor.tar.bz2",
+				alreadyCompressed: true,
+			})
+		default:
 			pending = append(pending, pendingAsset{
 				path:      imageFile,
 				assetType: dashapi.BootableDisk,
@@ -825,8 +858,11 @@ func (mgr *Manager) uploadBuildAssets(buildInfo *dashapi.Build, assetFolder stri
 	target := mgr.managercfg.SysTarget
 	kernelObjFile := filepath.Join(assetFolder, "obj", target.KernelObject)
 	if osutil.IsExist(kernelObjFile) {
-		pending = append(pending,
-			pendingAsset{kernelObjFile, dashapi.KernelObject, target.KernelObject})
+		pending = append(pending, pendingAsset{
+			path:      kernelObjFile,
+			assetType: dashapi.KernelObject,
+			name:      target.KernelObject,
+		})
 	}
 	// TODO: add initrd?
 	ret := []dashapi.NewAsset{}
@@ -844,7 +880,10 @@ func (mgr *Manager) uploadBuildAssets(buildInfo *dashapi.Build, assetFolder stri
 			log.Logf(0, "uploading an asset %s of type %s",
 				pendingAsset.path, pendingAsset.assetType)
 		}
-		extra := &asset.ExtraUploadArg{SkipIfExists: true}
+		extra := &storage.ExtraUploadArg{
+			SkipIfExists:      true,
+			AlreadyCompressed: pendingAsset.alreadyCompressed,
+		}
 		hash := sha256.New()
 		if _, err := io.Copy(hash, file); err != nil {
 			log.Logf(0, "failed calculate hash for the asset %s: %s", pendingAsset.path, err)
@@ -1173,6 +1212,23 @@ func (mgr *ManagerConfig) validate(cfg *Config) error {
 	}
 	if (mgr.Jobs.BisectCause || mgr.Jobs.BisectFix) && cfg.BisectBinDir == "" {
 		return fmt.Errorf("manager %v: enabled bisection but no bisect_bin_dir", mgr.Name)
+	}
+	if mgr.KernelBuilderImage != "" && !osutil.IsExist(mgr.KernelBuilderImage) {
+		return fmt.Errorf("manager %v: kernel_builder_image %v does not exist", mgr.Name, mgr.KernelBuilderImage)
+	}
+	for _, kv := range mgr.KernelBuildEnv {
+		if key, _, ok := strings.Cut(kv, "="); !ok || key == "" {
+			return fmt.Errorf("manager %v: kernel_build_env entry %q is not KEY=VALUE", mgr.Name, kv)
+		}
+	}
+	// Linux hosts cross-compile syz-executor for BSD targets against a sysroot (SOURCEDIR_*),
+	// so fail early if it's not usable instead of failing every syzkaller build later.
+	// Don't do this for other targets: e.g. Fuchsia builds the executor as part of the kernel build.
+	sysTarget := mgr.managercfg.SysTarget
+	if mgr.Disabled == "" && runtime.GOOS == targets.Linux && sysTarget.BuildOS == targets.Linux &&
+		(sysTarget.OS == targets.FreeBSD || sysTarget.OS == targets.OpenBSD) && sysTarget.BrokenCompiler != "" {
+		return fmt.Errorf("manager %v: broken compiler for %v/%v: %v",
+			mgr.Name, sysTarget.OS, sysTarget.Arch, sysTarget.BrokenCompiler)
 	}
 	return nil
 }

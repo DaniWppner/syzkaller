@@ -8,13 +8,12 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
 	_ "net/http/pprof" // app.yaml restricts this to admins
-	"net/url"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,7 +37,6 @@ import (
 	db "google.golang.org/appengine/v2/datastore"
 	"google.golang.org/appengine/v2/log"
 	"google.golang.org/appengine/v2/memcache"
-	"google.golang.org/appengine/v2/user"
 	proto "google.golang.org/genproto/googleapis/appengine/logging/v1"
 	ltype "google.golang.org/genproto/googleapis/logging/type"
 )
@@ -62,6 +60,7 @@ func initHTTPHandlers() {
 	http.Handle("/x/bisect.txt", handlerWrapper(handleTextX(textLog)))
 	http.Handle("/x/error.txt", handlerWrapper(handleTextX(textError)))
 	http.Handle("/x/minfo.txt", handlerWrapper(handleTextX(textMachineInfo)))
+	http.Handle("/x/ai_root_cause", handlerWrapper(handleAIRootCause))
 	http.Handle("/{ns}", handlerWrapper(handleMain))
 	http.Handle("/{ns}/fixed", handlerWrapper(handleFixed))
 	http.Handle("/{ns}/invalid", handlerWrapper(handleInvalid))
@@ -93,6 +92,7 @@ func initHTTPHandlers() {
 	http.HandleFunc("/cron/refresh_subsystems", handleRefreshSubsystems)
 	http.HandleFunc("/cron/subsystem_reports", handleSubsystemReports)
 	http.HandleFunc("/cron/update_coverdb_subsystems", handleUpdateCoverDBSubsystems)
+	http.HandleFunc("/cron/ai_patch_sync", handleAIPatchSync)
 }
 
 type uiMainPage struct {
@@ -226,6 +226,7 @@ type uiAdminPage struct {
 	JobOverviewLink     string
 	MemcacheStats       *memcache.Statistics
 	Stopped             bool
+	ConfirmStop         bool
 	StopLink            string
 	MoreStopClicks      int
 }
@@ -309,6 +310,17 @@ type uiBugPage struct {
 	AIJobs          []*uiAIJob
 	Managers        []string
 	DefaultManager  string
+	AIRootCause     *uiAIRootCause
+	// Set if the AI root cause analysis was requested, but the bug doesn't have it (anymore).
+	AIRootCauseMissing bool
+}
+
+type uiAIRootCause struct {
+	Summary          template.HTML
+	Analysis         template.HTML
+	KernelCommit     string
+	KernelCommitLink string
+	Expanded         bool
 }
 
 func (p *uiBugPage) GetJobs() []*uiAIJob {
@@ -410,6 +422,8 @@ type uiBug struct {
 	ImpactScore    int
 	NumCrashes     int64
 	NumCrashesBad  bool
+	NumDups        int
+	DupNumCrashes  int64
 	BisectCause    BisectStatus
 	BisectFix      BisectStatus
 	FirstTime      time.Time
@@ -471,10 +485,16 @@ type uiCrashTable struct {
 
 type uiJob struct {
 	*dashapi.JobInfo
-	Crash             *uiCrash
-	InvalidateJobLink string
-	RestartJobLink    string
-	FixCandidate      bool
+	Crash *uiCrash
+	// InvalidateJobKey and CSRFToken are set only for bisection jobs
+	// that the admin can invalidate on the bug page.
+	InvalidateJobKey string `json:"-"`
+	CSRFToken        string `json:"-"`
+	FixCandidate     bool
+	// AIBisection is set if this is not a syz-ci job, but a result of an AI bisection job.
+	AIBisection bool
+	// StillPresent is set if AI fix bisection determined that the bug is not fixed yet.
+	StillPresent bool
 }
 
 type uiBackportGroup struct {
@@ -558,6 +578,18 @@ func MakeBugFilter(r *http.Request) (*userBugFilter, error) {
 	}, nil
 }
 
+// checkAccess verifies that the filter does not refer to labels hidden from the current user.
+// Otherwise, filtering could be used to find out which bugs have the hidden labels.
+func (filter *userBugFilter) checkAccess(ctx context.Context, r *http.Request) error {
+	for _, rawLabel := range filter.Labels {
+		label, _ := splitLabel(rawLabel)
+		if err := checkAccessLevel(ctx, r, labelAccessLevel(label)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (filter *userBugFilter) MatchManagerName(name string) bool {
 	target := filter.ManagerName()
 	return target == "" || target == name
@@ -630,6 +662,9 @@ func handleMain(ctx context.Context, w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return fmt.Errorf("%w: failed to parse URL parameters", ErrClientBadRequest)
 	}
+	if err := filter.checkAccess(ctx, r); err != nil {
+		return err
+	}
 	if err := filter.InitializeAI(ctx, hdr.Namespace); err != nil {
 		return err
 	}
@@ -686,6 +721,9 @@ func handleInvalid(ctx context.Context, w http.ResponseWriter, r *http.Request) 
 }
 
 func handleManagerPage(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodPost && r.FormValue("send-repro") != "" {
+		return ErrClientMethodNotAllowed
+	}
 	hdr, err := commonHeader(ctx, r, w, "")
 	if err != nil {
 		return err
@@ -709,12 +747,14 @@ func handleManagerPage(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	accessLevel := accessLevel(ctx, r)
 	if accessLevel >= AccessUser {
 		managerPage.ShowReproForm = true
-		if repro := r.FormValue("send-repro"); repro != "" {
-			err := saveReproTask(ctx, hdr.Namespace, manager.Name, []byte(repro))
-			if err != nil {
-				return fmt.Errorf("failed to request reproduction: %w", err)
+		if r.Method == http.MethodPost {
+			if repro := r.PostFormValue("send-repro"); repro != "" {
+				err := saveReproTask(ctx, hdr.Namespace, manager.Name, []byte(repro))
+				if err != nil {
+					return fmt.Errorf("failed to request reproduction: %w", err)
+				}
+				managerPage.Message = "Repro request was saved!"
 			}
-			managerPage.Message = "Repro request was saved!"
 		}
 		tasks, err := loadReproTasks(ctx, hdr.Namespace, manager.Name, 5)
 		if err != nil {
@@ -949,8 +989,9 @@ func loadAllBackports(ctx context.Context, loadCrashes bool) ([]*rawBackport, er
 	for _, info := range list {
 		job := info.job
 		jobCommit := job.Commits[0]
-		to := &uiRepo{URL: job.MergeBaseRepo, Branch: job.MergeBaseBranch}
-		from := &uiRepo{URL: job.KernelRepo, Branch: job.KernelBranch}
+		// The same repository may be known under several addresses, see vcs.CanonicalRepoURL.
+		to := &uiRepo{URL: vcs.CanonicalRepoURL(job.MergeBaseRepo), Branch: job.MergeBaseBranch}
+		from := &uiRepo{URL: vcs.CanonicalRepoURL(job.KernelRepo), Branch: job.KernelBranch}
 		commit := &uiCommit{
 			Hash:       jobCommit.Hash,
 			Title:      jobCommit.Title,
@@ -993,7 +1034,7 @@ func namespacesForRepo(ctx context.Context, url, branch string) []string {
 			if repo.NoPoll {
 				continue
 			}
-			if repo.URL == url && repo.Branch == branch {
+			if vcs.SameRepo(repo.URL, url) && repo.Branch == branch {
 				has = true
 				break
 			}
@@ -1040,6 +1081,9 @@ func handleTerminalBugList(ctx context.Context, w http.ResponseWriter, r *http.R
 	if err != nil {
 		return fmt.Errorf("%w: failed to parse URL parameters", ErrClientBadRequest)
 	}
+	if err := typ.Filter.checkAccess(ctx, r); err != nil {
+		return err
+	}
 	extraBugs := []*Bug{}
 	if typ.Status == BugStatusFixed {
 		// Mix in bugs that have pending fixes.
@@ -1076,28 +1120,24 @@ func handleAdmin(ctx context.Context, w http.ResponseWriter, r *http.Request) er
 	if accessLevel != AccessAdmin {
 		return ErrAccess
 	}
-	switch action := r.FormValue("action"); action {
-	case "":
-	case "memcache_flush":
-		if err := memcache.Flush(ctx); err != nil {
-			return fmt.Errorf("failed to flush memcache: %w", err)
+	if r.Method != http.MethodPost && r.FormValue("action") != "" {
+		return ErrClientMethodNotAllowed
+	}
+	if r.Method == http.MethodPost {
+		switch action := r.PostFormValue("action"); action {
+		case "memcache_flush":
+			if err := memcache.Flush(ctx); err != nil {
+				return fmt.Errorf("failed to flush memcache: %w", err)
+			}
+		case "invalidate_bisection":
+			return handleInvalidateBisection(ctx, w, r)
+		case "emergency_stop":
+			if err := recordEmergencyStop(ctx); err != nil {
+				return fmt.Errorf("failed to record an emergency stop: %w", err)
+			}
+		default:
+			return fmt.Errorf("%w: unknown action %q", ErrClientBadRequest, action)
 		}
-	case "invalidate_bisection":
-		return handleInvalidateBisection(ctx, w, r)
-	case "updateBugReporting":
-		return updateBugReporting(ctx, w, r)
-	case "restartFailedBisections":
-		return restartFailedBisections(ctx, w, r)
-	case "setMissingBugFields":
-		return setMissingBugFields(ctx, w, r)
-	case "force_commit_info_update":
-		return forceCommitInfoUpdate(ctx, w, r)
-	case "emergency_stop":
-		if err := recordEmergencyStop(ctx); err != nil {
-			return fmt.Errorf("failed to record an emergency stop: %w", err)
-		}
-	default:
-		return fmt.Errorf("%w: unknown action %q", ErrClientBadRequest, action)
 	}
 	hdr, err := commonHeader(ctx, r, w, "")
 	if err != nil {
@@ -1176,7 +1216,8 @@ func handleAdmin(ctx context.Context, w http.ResponseWriter, r *http.Request) er
 	}
 	if r.FormValue("stop_clicked") != "" {
 		data.MoreStopClicks = 1
-		data.StopLink = urlutil.SetParam("/admin", "action", "emergency_stop")
+		data.ConfirmStop = true
+		data.StopLink = ""
 	}
 	if r.FormValue("job_type") != "" {
 		data.TypeJobs = &uiJobList{Title: "Last jobs:", Jobs: typeJobs}
@@ -1209,7 +1250,7 @@ func handleBug(ctx context.Context, w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	cfg := getNsConfig(ctx, hdr.Namespace)
-	bugDetails, err := loadBugDetails(ctx, bug, accessLevel)
+	bugDetails, err := loadBugDetails(ctx, bug, accessLevel, hdr.CSRFToken)
 	if err != nil {
 		return err
 	}
@@ -1221,32 +1262,9 @@ func handleBug(ctx context.Context, w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	var aiWorkflows []*uiWorkflow
-	var aiJobs []*uiAIJob
-	var patchVersions []*uiPatchVersion
-	if hdr.AI {
-		if hdr.AIActions {
-			aiWorkflows, err = aiBugWorkflows(ctx, bug)
-			if err != nil {
-				return err
-			}
-		}
-		jobs, err := aidb.LoadBugJobs(ctx, bug.keyHash(ctx))
-		if err != nil {
-			return err
-		}
-		jobs = compactAIJobs(jobs)
-		for _, job := range jobs {
-			aiJobs = append(aiJobs, makeUIAIJob(job))
-		}
-		if !hdr.Admin {
-			sanitizeUIJobs(aiJobs...)
-		}
-
-		patchVersions, err = getPatchVersions(ctx, bug, jobs, hdr.AIActions)
-		if err != nil {
-			return err
-		}
+	aiWorkflows, aiJobs, patchVersions, err := loadBugAI(ctx, bug, hdr)
+	if err != nil {
+		return err
 	}
 	managers, err := CachedManagerList(ctx, bug.Namespace)
 	if err != nil {
@@ -1258,7 +1276,7 @@ func handleBug(ctx context.Context, w http.ResponseWriter, r *http.Request) erro
 		Header:         hdr,
 		Now:            timeNow(ctx),
 		Sections:       sections,
-		LabelGroups:    getLabelGroups(ctx, bug),
+		LabelGroups:    getLabelGroups(ctx, bug, accessLevel),
 		Crashes:        crashesTable,
 		Bug:            bugDetails,
 		PatchVersions:  patchVersions,
@@ -1267,16 +1285,12 @@ func handleBug(ctx context.Context, w http.ResponseWriter, r *http.Request) erro
 		Managers:       managers,
 		DefaultManager: bugDefaultManager(ctx, bug, bugDetails),
 	}
+	data.AIRootCause, data.AIRootCauseMissing = makeUIAIRootCause(ctx, bug, r.FormValue(aiRootCauseParam) != "")
 	if accessLevel == AccessAdmin && !bug.hasUserSubsystems() {
 		data.DebugSubsystems = urlutil.SetParam(data.Bug.Link, "debug_subsystems", "1")
 	}
-	if workflow := r.FormValue("ai-job-create"); workflow != "" {
-		if err := handleBugJobCreate(ctx, r, hdr, bug, aiWorkflows, workflow); err != nil {
-			return err
-		}
-	}
-	if reportingID := r.FormValue("ai-job-iteration"); reportingID != "" {
-		if err := handleManualIterationJob(ctx, r, hdr, reportingID); err != nil {
+	if r.Method == http.MethodPost {
+		if err := handleBugPost(ctx, r, hdr, bug, aiWorkflows); err != nil {
 			return err
 		}
 	}
@@ -1286,6 +1300,53 @@ func handleBug(ctx context.Context, w http.ResponseWriter, r *http.Request) erro
 	}
 
 	return serveTemplate(w, "bug.html", data)
+}
+
+func loadBugAI(ctx context.Context, bug *Bug, hdr *uiHeader) (
+	[]*uiWorkflow, []*uiAIJob, []*uiPatchVersion, error) {
+	if !hdr.AI {
+		return nil, nil, nil, nil
+	}
+	var aiWorkflows []*uiWorkflow
+	var err error
+	if hdr.AIActions {
+		aiWorkflows, err = aiBugWorkflows(ctx, bug)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	jobs, err := aidb.LoadBugJobs(ctx, bug.keyHash(ctx))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	jobs = compactAIJobs(jobs)
+	var aiJobs []*uiAIJob
+	for _, job := range jobs {
+		aiJobs = append(aiJobs, makeUIAIJob(job))
+	}
+	if !hdr.Admin {
+		sanitizeUIJobs(aiJobs...)
+	}
+	patchVersions, err := getPatchVersions(ctx, bug, jobs, hdr.AIActions)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return aiWorkflows, aiJobs, patchVersions, nil
+}
+
+func handleBugPost(ctx context.Context, r *http.Request, hdr *uiHeader,
+	bug *Bug, aiWorkflows []*uiWorkflow) error {
+	if workflow := r.PostFormValue("ai-job-create"); workflow != "" {
+		if err := handleBugJobCreate(ctx, r, hdr, bug, aiWorkflows, workflow); err != nil {
+			return err
+		}
+	}
+	if reportingID := r.PostFormValue("ai-job-iteration"); reportingID != "" {
+		if err := handleManualIterationJob(ctx, hdr, reportingID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func bugDefaultManager(ctx context.Context, bug *Bug, bugDetails *uiBugDetails) string {
@@ -1304,27 +1365,26 @@ func handleBugJobCreate(ctx context.Context, r *http.Request, hdr *uiHeader,
 	if !hdr.AIActions {
 		return ErrAccess
 	}
-	if r.Method != http.MethodPost {
-		return ErrAccess
-	}
 	args, err := parseAIJobArgs(r, workflow, aiWorkflows)
 	if err != nil {
 		hdr.Message = err.Error()
 		return nil
 	}
-	if _, err := aiBugJobCreate(ctx, workflow, bug, args); err != nil {
+	jobID, err := aiBugJobCreate(ctx, workflow, bug, args)
+	if errors.Is(err, aidb.ErrDuplicateJob) {
+		hdr.Message = fmt.Sprintf("AI workflow %v is already queued for this bug", workflow)
+		hdr.MessageLink = fmt.Sprintf("/ai_job?id=%v", jobID)
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("failed to create AI job %q: %w", workflow, err)
 	}
 	hdr.Message = fmt.Sprintf("AI workflow %v is created", workflow)
 	return nil
 }
 
-func handleManualIterationJob(ctx context.Context, r *http.Request,
-	hdr *uiHeader, reportingID string) error {
+func handleManualIterationJob(ctx context.Context, hdr *uiHeader, reportingID string) error {
 	if !hdr.AIActions {
-		return ErrAccess
-	}
-	if r.Method != http.MethodPost {
 		return ErrAccess
 	}
 	job, err := aidb.CreatePatchIterationJob(ctx, reportingID, true)
@@ -1347,14 +1407,14 @@ func parseAIJobArgs(r *http.Request, workflow string, aiWorkflows []*uiWorkflow)
 			break
 		}
 	}
-	if selected != nil && selected.CustomBaseCommit && r.FormValue("base_commit_type") == "custom" {
-		if r.FormValue("base_commit") == "" {
+	if selected != nil && selected.CustomBaseCommit && r.PostFormValue("base_commit_type") == "custom" {
+		if r.PostFormValue("base_commit") == "" {
 			return nil, fmt.Errorf("custom base commit is empty")
 		}
-		args["BaseCommit"] = r.FormValue("base_commit")
+		args["BaseCommit"] = r.PostFormValue("base_commit")
 	}
-	if selected != nil && selected.SelectManager && r.FormValue("KernelConfigManager") != "" {
-		args["KernelConfigManager"] = r.FormValue("KernelConfigManager")
+	if selected != nil && selected.SelectManager && r.PostFormValue("KernelConfigManager") != "" {
+		args["KernelConfigManager"] = r.PostFormValue("KernelConfigManager")
 	}
 	return args, nil
 }
@@ -1438,19 +1498,19 @@ func createBugSections(ctx context.Context, cfg *Config, accessLevel AccessLevel
 	// - no fix bisections have been performed on the bug
 	// - fix bisection was performed but resulted in a crash on HEAD
 	// - there have been infrastructure problems during the job execution
-	if len(bugDetails.BisectFixJobs) > 1 || len(bugDetails.BisectFixJobs) > 0 && bugDetails.BisectFixJob == nil {
+	if showBisectAttempts(bugDetails.BisectFixJob, bugDetails.BisectFixJobs) {
 		sections = append(sections, makeCollapsibleBugJobs(
 			"Fix bisection attempts", bugDetails.BisectFixJobs))
 	}
 	// Similarly, a cause bisection can be repeated if there were infrastructure problems.
-	if len(bugDetails.BisectCauseJobs) > 1 || len(bugDetails.BisectCauseJobs) > 0 && bugDetails.BisectCauseJob == nil {
+	if showBisectAttempts(bugDetails.BisectCauseJob, bugDetails.BisectCauseJobs) {
 		sections = append(sections, makeCollapsibleBugJobs(
 			"Cause bisection attempts", bugDetails.BisectCauseJobs))
 	}
 	return sections, nil
 }
 
-func loadBugDetails(ctx context.Context, bug *Bug, accessLevel AccessLevel) (*uiBugDetails, error) {
+func loadBugDetails(ctx context.Context, bug *Bug, accessLevel AccessLevel, csrfToken string) (*uiBugDetails, error) {
 	managers, err := CachedManagerList(ctx, bug.Namespace)
 	if err != nil {
 		return nil, err
@@ -1487,12 +1547,17 @@ func loadBugDetails(ctx context.Context, bug *Bug, accessLevel AccessLevel) (*ui
 	if err != nil {
 		return nil, fmt.Errorf("failed to load cause bisections: %w", err)
 	}
-	ret.BisectCauseJobs, err = causeBisections.uiAll(ctx)
+	// Admins can invalidate bisections on the bug page.
+	canInvalidate := accessLevel == AccessAdmin
+	ret.BisectCauseJobs, err = causeBisections.uiAll(ctx, canInvalidate, csrfToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load all fix bisections: %w", err)
 	}
-	if bug.BisectCause > BisectPending {
-		ret.BisectCauseJob, err = causeBisections.uiBestBisection(ctx)
+	// AI bisection results take priority over syz-ci ones, see Bug.AIBisectCause.
+	if bug.AIBisectCause.present() {
+		ret.BisectCauseJob = makeUIAIBisectJob(dashapi.JobBisectCause, &bug.AIBisectCause)
+	} else if bug.BisectCause > BisectPending {
+		ret.BisectCauseJob, err = causeBisections.uiBestBisection(ctx, canInvalidate, csrfToken)
 		if err != nil {
 			return nil, err
 		}
@@ -1501,18 +1566,20 @@ func loadBugDetails(ctx context.Context, bug *Bug, accessLevel AccessLevel) (*ui
 	if err != nil {
 		return nil, fmt.Errorf("failed to load fix bisections: %w", err)
 	}
-	ret.BisectFixJobs, err = fixBisections.uiAll(ctx)
+	ret.BisectFixJobs, err = fixBisections.uiAll(ctx, canInvalidate, csrfToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load all fix bisections: %w", err)
 	}
-	if bug.BisectFix > BisectPending {
-		ret.BisectFixJob, err = fixBisections.uiBestBisection(ctx)
+	if bug.AIBisectFix.present() {
+		ret.BisectFixJob = makeUIAIBisectJob(dashapi.JobBisectFix, &bug.AIBisectFix)
+	} else if bug.BisectFix > BisectPending {
+		ret.BisectFixJob, err = fixBisections.uiBestBisection(ctx, canInvalidate, csrfToken)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if bug.FixCandidateJob != "" {
-		ret.FixCandidateJob, err = fixBisections.uiBestFixCandidate(ctx)
+		ret.FixCandidateJob, err = fixBisections.uiBestFixCandidate(ctx, canInvalidate, csrfToken)
 		if err != nil {
 			return nil, err
 		}
@@ -1552,14 +1619,14 @@ var labelGroupOrder = []labelGroupInfo{
 	},
 }
 
-func getLabelGroups(ctx context.Context, bug *Bug) []*uiBugLabelGroup {
+func getLabelGroups(ctx context.Context, bug *Bug, accessLevel AccessLevel) []*uiBugLabelGroup {
 	var ret []*uiBugLabelGroup
 	seenLabel := map[string]bool{}
 	for _, info := range labelGroupOrder {
 		obj := &uiBugLabelGroup{
 			Name: info.Name,
 		}
-		for _, entry := range bug.Labels {
+		for _, entry := range bug.visibleLabels(accessLevel) {
 			if seenLabel[entry.String()] {
 				continue
 			}
@@ -1582,7 +1649,7 @@ func debugBugSubsystems(ctx context.Context, w http.ResponseWriter, bug *Bug) er
 		w.Write([]byte("Subsystem service was not found."))
 		return nil
 	}
-	_, err := inferSubsystems(ctx, bug, bug.key(ctx), &debugtracer.GenericTracer{
+	_, err := inferSubsystems(ctx, bug.Namespace, bug.key(ctx), bug.AIRootCause.Files, &debugtracer.GenericTracer{
 		TraceWriter: w,
 	})
 	if err != nil {
@@ -1943,7 +2010,13 @@ func prepareBugGroups(ctx context.Context, bugs []*Bug, managers []string,
 		if bug == nil {
 			continue // this can be an invalid bug which we filtered above
 		}
-		mergeUIBug(ctx, bug, dup)
+		// Note: we intentionally don't merge any data of the dup into the
+		// canonical bug. The dup's crashes, reproducers and bisections are not
+		// displayed on the canonical bug page, and the rest of the code (bug
+		// filtering, repro scheduling, bisection, obsoleting) also only ever
+		// considers the bug's own data. We only show that the dups exist.
+		bug.NumDups++
+		bug.DupNumCrashes += dup.NumCrashes
 	}
 	cfg := getNsConfig(ctx, ns)
 	var uiGroups []*uiBugGroup
@@ -2218,8 +2291,8 @@ func createUIBug(ctx context.Context, bug *Bug, state *ReportingState, managers 
 		Namespace:      bug.Namespace,
 		Title:          bug.displayTitle(),
 		ImpactScore:    report.TitlesToImpact(bug.Title, bug.AltTitles...),
-		BisectCause:    bug.BisectCause,
-		BisectFix:      bug.BisectFix,
+		BisectCause:    bug.AIBisectCause.status(bug.BisectCause),
+		BisectFix:      bug.AIBisectFix.status(bug.BisectFix),
 		NumCrashes:     bug.NumCrashes,
 		FirstTime:      bug.FirstTime,
 		LastTime:       bug.LastTime,
@@ -2238,7 +2311,8 @@ func createUIBug(ctx context.Context, bug *Bug, state *ReportingState, managers 
 		Discussions:    bug.discussionSummary(),
 		ID:             bug.keyHash(ctx),
 	}
-	for _, entry := range bug.Labels {
+	// Non-public labels are only displayed on the bug page.
+	for _, entry := range bug.visibleLabels(AccessPublic) {
 		uiBug.Labels = append(uiBug.Labels, makeBugLabelUI(ctx, bug, entry))
 	}
 	updateBugBadness(ctx, uiBug)
@@ -2271,31 +2345,6 @@ func createUIBug(ctx context.Context, bug *Bug, state *ReportingState, managers 
 	return uiBug
 }
 
-func mergeUIBug(ctx context.Context, bug *uiBug, dup *Bug) {
-	bug.NumCrashes += dup.NumCrashes
-	bug.BisectCause = mergeBisectStatus(bug.BisectCause, dup.BisectCause)
-	bug.BisectFix = mergeBisectStatus(bug.BisectFix, dup.BisectFix)
-	if bug.LastTime.Before(dup.LastTime) {
-		bug.LastTime = dup.LastTime
-	}
-	// Note: we intentionally don't merge the repro flags of the dup.
-	// The reproducers belong to the dup bug and are not displayed on the
-	// canonical bug page, so it would only be confusing. All the rest of the
-	// code (bug filtering, repro scheduling, reporting) also only considers
-	// the bug's own reproducers.
-	updateBugBadness(ctx, bug)
-}
-
-func mergeBisectStatus(a, b BisectStatus) BisectStatus {
-	// The statuses are stored in the datastore, so we can't reorder them.
-	// But if one of bisections is Yes, then we want to show Yes.
-	bisectPriority := [bisectStatusLast]int{0, 1, 2, 6, 5, 4, 3}
-	if bisectPriority[a] >= bisectPriority[b] {
-		return a
-	}
-	return b
-}
-
 func updateBugBadness(ctx context.Context, bug *uiBug) {
 	bug.NumCrashesBad = bug.NumCrashes >= 10000 && timeNow(ctx).Sub(bug.LastTime) < 24*time.Hour
 }
@@ -2325,21 +2374,20 @@ func loadCrashesForBug(ctx context.Context, bug *Bug) ([]*uiCrash, template.HTML
 		return nil, "", err
 	}
 	sampleBuild := builds[crashes[0].BuildID]
-	linkifiedReport := linkifyReport(sampleReport, sampleBuild.KernelRepo, sampleBuild.KernelCommit)
+	linkifiedReport := linkifyText(ctx, string(sampleReport), sampleBuild.KernelRepo, sampleBuild.KernelCommit)
 	return results, linkifiedReport, nil
 }
 
-func linkifyReport(report []byte, repo, commit string) template.HTML {
-	escaped := template.HTMLEscapeString(string(report))
-	return template.HTML(sourceFileRe.ReplaceAllStringFunc(escaped, func(match string) string {
-		sub := sourceFileRe.FindStringSubmatch(match)
-		line, _ := strconv.Atoi(sub[3])
-		url := vcs.FileLink(repo, commit, sub[2], line)
-		return fmt.Sprintf("%v<a href='%v'>%v:%v</a>%v", sub[1], url, sub[2], sub[3], sub[4])
-	}))
+// linkifyText turns source file references in plain text into links.
+// The links are only cosmetic, so errors are logged and the text is shown as is.
+func linkifyText(ctx context.Context, text, repo, commit string) template.HTML {
+	res, err := html.LinkifyHTML(text, repo, commit)
+	if err != nil {
+		log.Errorf(ctx, "failed to linkify source references: %v", err)
+		return template.HTML(template.HTMLEscapeString(text))
+	}
+	return res
 }
-
-var sourceFileRe = regexp.MustCompile("( |\t|\n)([a-zA-Z0-9/_.-]+\\.(?:h|c|cc|cpp|s|S|go|rs)):([0-9]+)( |!|\\)|\t|\n)")
 
 func makeUIAssets(ctx context.Context, build *Build, crash *Crash, forReport bool) []*uiAsset {
 	var uiAssets []*uiAsset
@@ -2417,8 +2465,9 @@ func loadRepos(ctx context.Context, ns string) ([]*uiRepo, error) {
 		if build == nil {
 			continue
 		}
+		// Managers may refer to the same repository by different addresses, see vcs.CanonicalRepoURL.
 		repo := &uiRepo{
-			URL:    build.KernelRepo,
+			URL:    vcs.CanonicalRepoURL(build.KernelRepo),
 			Branch: build.KernelBranch,
 		}
 		hash := repo.String()
@@ -2429,10 +2478,7 @@ func loadRepos(ctx context.Context, ns string) ([]*uiRepo, error) {
 		ret = append(ret, repo)
 	}
 	slices.SortFunc(ret, func(a, b *uiRepo) int {
-		if a.URL != b.URL {
-			return cmp.Compare(a.URL, b.URL)
-		}
-		return cmp.Compare(a.Branch, b.Branch)
+		return cmp.Or(cmp.Compare(a.URL, b.URL), cmp.Compare(a.Branch, b.Branch))
 	})
 	return ret, nil
 }
@@ -2656,10 +2702,8 @@ func loadTestPatchJobs(ctx context.Context, bug *Bug) ([]*uiJob, error) {
 
 func makeUIJob(ctx context.Context, job *Job, jobKey *db.Key, bug *Bug, crash *Crash, build *Build) *uiJob {
 	ui := &uiJob{
-		JobInfo:           makeJobInfo(ctx, job, jobKey, bug, build, crash),
-		InvalidateJobLink: invalidateJobLink(ctx, job, jobKey, false),
-		RestartJobLink:    invalidateJobLink(ctx, job, jobKey, true),
-		FixCandidate:      job.IsCrossTree(),
+		JobInfo:      makeJobInfo(ctx, job, jobKey, bug, build, crash),
+		FixCandidate: job.IsCrossTree(),
 	}
 	if crash != nil {
 		ui.Crash = makeUICrash(ctx, crash, build)
@@ -2667,23 +2711,44 @@ func makeUIJob(ctx context.Context, job *Job, jobKey *db.Key, bug *Bug, crash *C
 	return ui
 }
 
-func invalidateJobLink(ctx context.Context, job *Job, jobKey *db.Key, restart bool) string {
-	if !user.IsAdmin(ctx) {
-		return ""
+// makeUIAIBisectJob presents an AI bisection result in the form the bug page shows bisections in.
+func makeUIAIBisectJob(typ dashapi.JobType, res *BugAIBisect) *uiJob {
+	info := &dashapi.JobInfo{
+		Type:       typ,
+		KernelRepo: res.KernelRepo,
+		LogLink:    fmt.Sprintf("/ai_job?id=%v", res.JobID),
+		// There is no syz-ci job behind the result, so there is no pending report either.
+		Reported: true,
 	}
-	if job.InvalidatedBy != "" || job.Finished.IsZero() {
-		return ""
+	for _, com := range res.Commits {
+		info.Commits = append(info.Commits, &dashapi.Commit{
+			Hash:   com.Hash,
+			Title:  com.Title,
+			Author: fmt.Sprintf("%v <%v>", com.AuthorName, com.Author),
+			Date:   com.Date,
+			Link:   vcs.CommitLink(res.KernelRepo, com.Hash),
+		})
 	}
-	if job.Type != JobBisectCause && job.Type != JobBisectFix {
-		return ""
+	if len(info.Commits) == 1 {
+		info.Commit = info.Commits[0]
+		info.Commits = nil
 	}
-	params := url.Values{}
-	params.Add("action", "invalidate_bisection")
-	params.Add("key", jobKey.Encode())
-	if restart {
-		params.Add("restart", "1")
+	return &uiJob{
+		JobInfo:      info,
+		AIBisection:  true,
+		StillPresent: res.StillPresent,
 	}
-	return "/admin?" + params.Encode()
+}
+
+// showBisectAttempts says if the syz-ci bisection jobs need to be listed in a separate section:
+// that is the case if there are several of them, or if the only one is not what is shown at the top.
+func showBisectAttempts(shown *uiJob, all []*uiJob) bool {
+	return len(all) > 1 || len(all) == 1 && (shown == nil || shown.AIBisection)
+}
+
+func canInvalidateBisection(job *Job) bool {
+	return job.InvalidatedBy == "" && !job.Finished.IsZero() &&
+		(job.Type == JobBisectCause || job.Type == JobBisectFix)
 }
 
 func formatLogLine(line string) string {
@@ -2776,18 +2841,23 @@ func fetchErrorLogs(ctx context.Context) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func (j *bugJob) ui(ctx context.Context) (*uiJob, error) {
+func (j *bugJob) ui(ctx context.Context, canInvalidate bool, csrfToken string) (*uiJob, error) {
 	err := j.load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return makeUIJob(ctx, j.job, j.key, j.bug, j.crash, j.build), nil
+	ui := makeUIJob(ctx, j.job, j.key, j.bug, j.crash, j.build)
+	if canInvalidate && csrfToken != "" && canInvalidateBisection(j.job) {
+		ui.InvalidateJobKey = j.key.Encode()
+		ui.CSRFToken = csrfToken
+	}
+	return ui, nil
 }
 
-func (b *bugJobs) uiAll(ctx context.Context) ([]*uiJob, error) {
+func (b *bugJobs) uiAll(ctx context.Context, canInvalidate bool, csrfToken string) ([]*uiJob, error) {
 	var ret []*uiJob
 	for _, j := range b.all() {
-		obj, err := j.ui(ctx)
+		obj, err := j.ui(ctx, canInvalidate, csrfToken)
 		if err != nil {
 			return nil, err
 		}
@@ -2796,20 +2866,20 @@ func (b *bugJobs) uiAll(ctx context.Context) ([]*uiJob, error) {
 	return ret, nil
 }
 
-func (b *bugJobs) uiBestBisection(ctx context.Context) (*uiJob, error) {
+func (b *bugJobs) uiBestBisection(ctx context.Context, canInvalidate bool, csrfToken string) (*uiJob, error) {
 	j := b.bestBisection()
 	if j == nil {
 		return nil, nil
 	}
-	return j.ui(ctx)
+	return j.ui(ctx, canInvalidate, csrfToken)
 }
 
-func (b *bugJobs) uiBestFixCandidate(ctx context.Context) (*uiJob, error) {
+func (b *bugJobs) uiBestFixCandidate(ctx context.Context, canInvalidate bool, csrfToken string) (*uiJob, error) {
 	j := b.bestFixCandidate()
 	if j == nil {
 		return nil, nil
 	}
-	return j.ui(ctx)
+	return j.ui(ctx, canInvalidate, csrfToken)
 }
 
 // bugExtLink should be preferred to bugLink since it provides a URL that's more consistent with

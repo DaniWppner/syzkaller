@@ -6,46 +6,68 @@ package triage
 import (
 	"regexp"
 	"slices"
-	"strings"
 
 	"github.com/google/syzkaller/syz-cluster/pkg/api"
 )
 
-func SelectFuzzConfigs(series *api.Series, fuzzConfigs []*api.FuzzTriageTarget) []*api.KernelFuzzConfig {
-	seriesCc := map[string]bool{}
-	for _, cc := range series.Cc {
-		seriesCc[strings.ToLower(cc)] = true
+func SelectFuzzConfigs(series *api.Series, targets []*api.FuzzTriageTarget) []*api.KernelFuzzConfig {
+	// Large stable RCs touch many subsystems across the kernel; fuzz them unfocused.
+	if series.IsStableRC() && len(series.Patches) > api.MaxRCFocusedPatches {
+		return defaultTargets(targets)
 	}
-	modifiedFiles := series.ModifiedFiles()
-	var ret, defaultRet []*api.KernelFuzzConfig
-	for _, config := range fuzzConfigs {
-		matched := slices.ContainsFunc(config.EmailLists, func(cc string) bool {
-			return seriesCc[cc]
-		})
-		matched = matched || matchesPaths(config.PathRegexps, modifiedFiles)
-		if matched {
-			ret = append(ret, expandCampaigns(config)...)
-		} else if len(config.EmailLists) == 0 && len(config.PathRegexps) == 0 {
-			defaultRet = append(defaultRet, expandCampaigns(config)...)
-		}
-	}
-	// We want to return the fallback option only if no element matched exactly.
-	if len(ret) > 0 {
+	if ret := selectByPaths(targets, series.ModifiedFiles()); len(ret) > 0 {
 		return ret
 	}
-	return defaultRet
+	return defaultTargets(targets)
 }
 
-func matchesPaths(regexps, modifiedFiles []string) bool {
+func filterTargets(targets []*api.FuzzTriageTarget, match func(*api.FuzzTriageTarget) bool) []*api.KernelFuzzConfig {
+	var ret []*api.KernelFuzzConfig
+	for _, t := range targets {
+		if match(t) {
+			ret = append(ret, expandCampaigns(t)...)
+		}
+	}
+	return ret
+}
+
+func defaultTargets(targets []*api.FuzzTriageTarget) []*api.KernelFuzzConfig {
+	return filterTargets(targets, func(t *api.FuzzTriageTarget) bool {
+		return len(t.PathRegexps) == 0
+	})
+}
+
+func selectByPaths(targets []*api.FuzzTriageTarget, files []string) []*api.KernelFuzzConfig {
+	return filterTargets(targets, func(t *api.FuzzTriageTarget) bool {
+		return matchesPaths(t.PathRegexps, t.ExcludePathRegexps, files)
+	})
+}
+
+func matchesPaths(regexps, excludeRegexps, modifiedFiles []string) bool {
 	if len(regexps) == 0 || len(modifiedFiles) == 0 {
 		return false
 	}
-	for _, r := range regexps {
-		re, err := regexp.Compile(r)
-		if err != nil {
-			continue
+	include := compileRegexps(regexps)
+	exclude := compileRegexps(excludeRegexps)
+	for _, file := range modifiedFiles {
+		if matchesAny(include, file) && !matchesAny(exclude, file) {
+			return true
 		}
-		if slices.ContainsFunc(modifiedFiles, re.MatchString) {
+	}
+	return false
+}
+
+func compileRegexps(regexps []string) []*regexp.Regexp {
+	var ret []*regexp.Regexp
+	for _, r := range regexps {
+		ret = append(ret, regexp.MustCompile(r))
+	}
+	return ret
+}
+
+func matchesAny(regexps []*regexp.Regexp, str string) bool {
+	for _, re := range regexps {
+		if re.MatchString(str) {
 			return true
 		}
 	}

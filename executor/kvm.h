@@ -51,6 +51,12 @@
 #define X86_SYZOS_ADDR_BOOT_ARGS 0x2F000
 
 #define X86_SYZOS_ADDR_SMRAM 0x30000
+#define X86_SYZOS_SMRAM_PAGES 16
+#define X86_SYZOS_SMM_ENTRY_OFFSET 0x8000
+#define X86_SYZOS_SMM_STATE_OFFSET 0xfe00
+// Reserve 2 bytes at the end of the code region for the trailing RSM (0x0f, 0xaa).
+#define X86_SYZOS_SMM_MAX_CODE_SIZE \
+	(X86_SYZOS_SMM_STATE_OFFSET - X86_SYZOS_SMM_ENTRY_OFFSET - 2)
 // Write to this page to trigger a page fault and stop KVM_RUN.
 #define X86_SYZOS_ADDR_EXIT 0x40000
 // Dedicated address within the exit page for the uexit command.
@@ -58,10 +64,13 @@
 #define X86_SYZOS_ADDR_DIRTY_PAGES 0x41000
 #define X86_SYZOS_ADDR_USER_CODE 0x50000
 // Location of the SYZOS guest code. Name shared with ARM64 SYZOS.
-#define SYZOS_ADDR_EXECUTOR_CODE 0x54000
+#define SYZOS_ADDR_EXECUTOR_CODE 0x70000
 #define X86_SYZOS_ADDR_SCRATCH_CODE 0x58000
+// L1 stacks, one page per vCPU (KVM_MAX_VCPU pages). Each vCPU starts with RSP 0x80 bytes below
+// the top of its page.
 #define X86_SYZOS_ADDR_STACK_BOTTOM 0x60000
-#define X86_SYZOS_ADDR_STACK0 0x60f80
+#define X86_SYZOS_ADDR_STACK0 (X86_SYZOS_ADDR_STACK_BOTTOM + 0xf80)
+#define X86_SYZOS_ADDR_VCPU_STACK(cpu) (X86_SYZOS_ADDR_STACK0 + (cpu) * KVM_PAGE_SIZE)
 
 // Base address for all per-L1-VCPU regions.
 #define X86_SYZOS_PER_VCPU_REGIONS_BASE 0x400000
@@ -75,6 +84,21 @@
 #define X86_SYZOS_L1_VCPU_OFFSET_VM_ARCH_SPECIFIC 0x0000
 // Base offset for the area containing the 4 L2 VM slots.
 #define X86_SYZOS_L1_VCPU_OFFSET_L2_VMS_AREA 0x1000
+// VMFUNC EPTP lists (one 4KB page per L2 VM, Intel only), after the 4 L2 VM slots.
+#define X86_SYZOS_L1_VCPU_OFFSET_EPTP_LISTS 0x25000
+// Hyper-V VP assist page, partition assist page, and eVMCS pages (one 4KB page per L2 VM).
+#define X86_SYZOS_L1_VCPU_OFFSET_HV_VP_ASSIST 0x29000
+#define X86_SYZOS_L1_VCPU_OFFSET_HV_PARTITION_ASSIST 0x2a000
+#define X86_SYZOS_L1_VCPU_OFFSET_EVMCS_PAGES 0x2b000
+// Per-L1-VCPU hypercall stub (writable for cross-vendor patching) and inline payload buffers.
+#define X86_SYZOS_L1_VCPU_OFFSET_HCALL_STUB 0x2f000
+#define X86_SYZOS_L1_VCPU_OFFSET_HCALL_DATA 0x30000
+#define X86_SYZOS_L1_VCPU_OFFSET_HCALL_OUT 0x31000
+// Intel nested APICv pages: virtual-APIC and posted-interrupt descriptor (one 4KB page per L2 VM),
+// plus a shared APIC-access backing page.
+#define X86_SYZOS_L1_VCPU_OFFSET_VAPIC_PAGES 0x32000
+#define X86_SYZOS_L1_VCPU_OFFSET_PI_DESC_PAGES 0x36000
+#define X86_SYZOS_L1_VCPU_OFFSET_APIC_ACCESS_PAGE 0x3a000
 
 // Global state page (Allocator offsets, etc).
 #define X86_SYZOS_ADDR_GLOBALS 0x17F000
@@ -87,7 +111,7 @@
 // Layout of a single L2 VM's data block.
 
 // Size of the memory block for a single L2 VM.
-#define X86_SYZOS_L2_VM_REGION_SIZE 0x8000
+#define X86_SYZOS_L2_VM_REGION_SIZE 0x9000
 
 // Offsets within a single L2 VM's region.
 #define X86_SYZOS_L2_VM_OFFSET_VMCS_VMCB 0x0000
@@ -96,6 +120,8 @@
 // 4 pages for L2 EPT/NPT.
 #define X86_SYZOS_L2_VM_OFFSET_VM_PGTABLE 0x3000
 #define X86_SYZOS_L2_VM_OFFSET_MSR_BITMAP 0x7000
+// VMX MSR load/store lists (Intel only), see X86_SYZOS_MSR_LIST_*.
+#define X86_SYZOS_L2_VM_OFFSET_MSR_LISTS 0x8000
 
 // Subsequent addresses are shifted to accommodate all L1 VCPU regions.
 #define X86_SYZOS_ADDR_UNUSED 0x1000000
@@ -121,10 +147,62 @@
 	 X86_SYZOS_L1_VCPU_OFFSET_L2_VMS_AREA + (vm) * X86_SYZOS_L2_VM_REGION_SIZE + \
 	 X86_SYZOS_L2_VM_OFFSET_VM_PGTABLE)
 
+#define X86_SYZOS_ADDR_MSR_LISTS(cpu, vm)                                            \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE +   \
+	 X86_SYZOS_L1_VCPU_OFFSET_L2_VMS_AREA + (vm) * X86_SYZOS_L2_VM_REGION_SIZE + \
+	 X86_SYZOS_L2_VM_OFFSET_MSR_LISTS)
+
+// The MSR lists page holds three lists of 16-byte VMX MSR entries.
+#define X86_SYZOS_MSR_LIST_SIZE 0x400
+#define X86_SYZOS_MSR_LIST_MAX_ENTRIES (X86_SYZOS_MSR_LIST_SIZE / 16)
+#define X86_SYZOS_MSR_LIST_OFFSET_ENTRY_LOAD 0x000
+#define X86_SYZOS_MSR_LIST_OFFSET_EXIT_LOAD 0x400
+#define X86_SYZOS_MSR_LIST_OFFSET_EXIT_STORE 0x800
+
 #define X86_SYZOS_ADDR_MSR_BITMAP(cpu, vm)                                           \
 	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE +   \
 	 X86_SYZOS_L1_VCPU_OFFSET_L2_VMS_AREA + (vm) * X86_SYZOS_L2_VM_REGION_SIZE + \
 	 X86_SYZOS_L2_VM_OFFSET_MSR_BITMAP)
+
+#define X86_SYZOS_ADDR_EPTP_LIST(cpu, vm)                                          \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_EPTP_LISTS + (vm) * KVM_PAGE_SIZE)
+
+#define X86_SYZOS_ADDR_HV_VP_ASSIST(cpu)                                           \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_HV_VP_ASSIST)
+
+#define X86_SYZOS_ADDR_HV_PARTITION_ASSIST(cpu)                                    \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_HV_PARTITION_ASSIST)
+
+#define X86_SYZOS_ADDR_EVMCS(cpu, vm)                                              \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_EVMCS_PAGES + (vm) * KVM_PAGE_SIZE)
+
+#define X86_SYZOS_ADDR_HCALL_STUB(cpu)                                             \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_HCALL_STUB)
+
+#define X86_SYZOS_ADDR_HCALL_DATA(cpu)                                             \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_HCALL_DATA)
+
+#define X86_SYZOS_ADDR_HCALL_OUT(cpu)                                              \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_HCALL_OUT)
+
+#define X86_SYZOS_ADDR_VAPIC(cpu, vm)                                              \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_VAPIC_PAGES + (vm) * KVM_PAGE_SIZE)
+
+#define X86_SYZOS_ADDR_PI_DESC(cpu, vm)                                            \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_PI_DESC_PAGES + (vm) * KVM_PAGE_SIZE)
+
+#define X86_SYZOS_ADDR_APIC_ACCESS(cpu)                                            \
+	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
+	 X86_SYZOS_L1_VCPU_OFFSET_APIC_ACCESS_PAGE)
 
 #define X86_SYZOS_ADDR_VM_ARCH_SPECIFIC(cpu)                                       \
 	(X86_SYZOS_PER_VCPU_REGIONS_BASE + (cpu) * X86_SYZOS_L1_VCPU_REGION_SIZE + \
@@ -193,6 +271,10 @@
 #define X86_PDE64_G (1ULL << 8)
 
 // Intel-specific EPT Flags.
+#define EPT_READ 1ULL
+#define EPT_WRITE (1ULL << 1)
+#define EPT_EXEC (1ULL << 2)
+#define EPT_RWX_MASK (EPT_READ | EPT_WRITE | EPT_EXEC)
 #define EPT_MEMTYPE_WB (6ULL << 3)
 #define EPT_ACCESSED (1ULL << 8)
 #define EPT_DIRTY (1ULL << 9)
@@ -249,6 +331,37 @@
 #define X86_MSR_VM_HSAVE_PA 0xc0010117
 #define X86_MSR_IA32_VMX_PROCBASED_CTLS2 0x48B
 
+// Hyper-V CPUID leaves, synthetic MSRs, and enlightenment constants.
+#define HV_CPUID_VENDOR_AND_MAX_FUNCTIONS 0x40000000
+#define HV_CPUID_INTERFACE 0x40000001
+#define HV_CPUID_FEATURES 0x40000003
+#define HV_CPUID_INTERFACE_SIGNATURE 0x31237648 // "Hv#1"
+#define HV_X64_MSR_GUEST_OS_ID 0x40000000
+#define HV_X64_MSR_VP_ASSIST_PAGE 0x40000073
+#define HV_X64_MSR_VP_ASSIST_PAGE_ENABLE 0x00000001
+#define HV_LINUX_VENDOR_ID 0x8100ULL
+#define HV_MSR_APIC_ACCESS_AVAILABLE (1U << 4)
+#define KVM_EVMCS_VERSION 1
+
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_NONE 0
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_IO_BITMAP (1U << 0)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_MSR_BITMAP (1U << 1)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_CONTROL_GRP2 (1U << 2)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_CONTROL_GRP1 (1U << 3)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_CONTROL_PROC (1U << 4)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_CONTROL_EVENT (1U << 5)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_CONTROL_ENTRY (1U << 6)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_CONTROL_EXCPN (1U << 7)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_CRDR (1U << 8)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_CONTROL_XLAT (1U << 9)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_GUEST_BASIC (1U << 10)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_GUEST_GRP1 (1U << 11)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_GUEST_GRP2 (1U << 12)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_HOST_POINTER (1U << 13)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_HOST_GRP1 (1U << 14)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_ENLIGHTENMENTSCONTROL (1U << 15)
+#define HV_VMX_ENLIGHTENED_CLEAN_FIELD_ALL 0xFFFF
+
 // VMX control bits
 #define RFLAGS_1_BIT (1ULL << 1)
 #define CPU_BASED_HLT_EXITING (1U << 7)
@@ -263,6 +376,31 @@
 #define SECONDARY_EXEC_ENABLE_RDTSCP (1U << 3)
 #define VM_EXIT_HOST_ADDR_SPACE_SIZE (1U << 9)
 #define CPU_BASED_ACTIVATE_SECONDARY_CONTROLS (1U << 31)
+
+#define PIN_BASED_EXT_INTR_MASK (1U << 0)
+#define PIN_BASED_POSTED_INTR (1U << 7)
+#define CPU_BASED_TPR_SHADOW (1U << 21)
+#define CPU_BASED_USE_IO_BITMAPS (1U << 25)
+#define CPU_BASED_USE_MSR_BITMAPS (1U << 28)
+#define SECONDARY_EXEC_VIRTUALIZE_APIC_ACCESSES (1U << 0)
+#define SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE (1U << 4)
+#define SECONDARY_EXEC_APIC_REGISTER_VIRT (1U << 8)
+#define SECONDARY_EXEC_VIRTUAL_INTR_DELIVERY (1U << 9)
+#define SECONDARY_EXEC_ENABLE_VMFUNC (1U << 13)
+#define SECONDARY_EXEC_SHADOW_VMCS (1U << 14)
+#define SECONDARY_EXEC_PAGE_MOD_LOGGING (1U << 17)
+#define VMX_VMFUNC_EPTP_SWITCHING (1ULL << 0)
+#define VMX_VMFUNC_EPTP_ENTRIES 512
+#define VM_EXIT_ACK_INTR_ON_EXIT (1U << 15)
+
+#define X86_MSR_IA32_APIC_BASE 0x1b
+#define X86_APIC_BASE_X2APIC (1ULL << 10)
+#define X86_APIC_BASE_ENABLE (1ULL << 11)
+#define X86_MSR_X2APIC_SVR 0x80f
+#define X86_MSR_X2APIC_ICR 0x830
+#define X86_MSR_X2APIC_SELF_IPI 0x83f
+#define X86_APIC_ICR_SELF_NMI 0x44400ULL
+#define X86_SYZOS_POSTED_INTR_NV 0xf2
 
 #define VMX_ACCESS_RIGHTS_P (1 << 7)
 #define VMX_ACCESS_RIGHTS_S (1 << 4)
@@ -289,10 +427,25 @@
 // VMCS Control Fields.
 #define VMCS_VIRTUAL_PROCESSOR_ID 0x00000000
 #define VMCS_POSTED_INTR_NV 0x00000002
+#define VMCS_IO_BITMAP_A 0x00002000
+#define VMCS_IO_BITMAP_B 0x00002002
 #define VMCS_MSR_BITMAP 0x00002004
-#define VMCS_VMREAD_BITMAP 0x00002006
-#define VMCS_VMWRITE_BITMAP 0x00002008
+#define VMCS_VM_EXIT_MSR_STORE_ADDR 0x00002006
+#define VMCS_VM_EXIT_MSR_LOAD_ADDR 0x00002008
+#define VMCS_VM_ENTRY_MSR_LOAD_ADDR 0x0000200a
+#define VMCS_VMREAD_BITMAP 0x00002026
+#define VMCS_VMWRITE_BITMAP 0x00002028
+#define VMCS_PML_ADDRESS 0x0000200e
+#define VMCS_TSC_OFFSET 0x00002010
+#define VMCS_VIRTUAL_APIC_PAGE_ADDR 0x00002012
+#define VMCS_APIC_ACCESS_ADDR 0x00002014
+#define VMCS_POSTED_INTR_DESC_ADDR 0x00002016
+#define VMCS_VM_FUNCTION_CONTROL 0x00002018
 #define VMCS_EPT_POINTER 0x0000201a
+#define VMCS_EPTP_LIST_ADDRESS 0x00002024
+#define VMCS_XSS_EXIT_BITMAP 0x0000202c
+#define VMCS_ENCLS_EXITING_BITMAP 0x0000202e
+#define VMCS_TSC_MULTIPLIER 0x00002032
 #define VMCS_LINK_POINTER 0x00002800
 #define VMCS_PIN_BASED_VM_EXEC_CONTROL 0x00004000
 #define VMCS_CPU_BASED_VM_EXEC_CONTROL 0x00004002
@@ -306,15 +459,25 @@
 #define VMCS_VM_ENTRY_CONTROLS 0x00004012
 #define VMCS_VM_ENTRY_MSR_LOAD_COUNT 0x00004014
 #define VMCS_VM_ENTRY_INTR_INFO_FIELD 0x00004016
+#define VMCS_VM_ENTRY_EXCEPTION_ERROR_CODE 0x00004018
+#define VMCS_VM_ENTRY_INSTRUCTION_LEN 0x0000401a
 #define VMCS_TPR_THRESHOLD 0x0000401c
 #define VMCS_SECONDARY_VM_EXEC_CONTROL 0x0000401e
 #define VMCS_VM_INSTRUCTION_ERROR 0x00004400
 #define VMCS_VM_EXIT_REASON 0x00004402
+#define VMCS_VM_EXIT_INTR_INFO 0x00004404
+#define VMCS_VM_EXIT_INTR_ERROR_CODE 0x00004406
+#define VMCS_IDT_VECTORING_INFO_FIELD 0x00004408
+#define VMCS_IDT_VECTORING_ERROR_CODE 0x0000440a
+#define VMCS_VM_EXIT_INSTRUCTION_LEN 0x0000440c
+#define VMCS_VMX_INSTRUCTION_INFO 0x0000440e
 #define VMCS_VMX_PREEMPTION_TIMER_VALUE 0x0000482e
 #define VMCS_CR0_GUEST_HOST_MASK 0x00006000
 #define VMCS_CR4_GUEST_HOST_MASK 0x00006002
 #define VMCS_CR0_READ_SHADOW 0x00006004
 #define VMCS_CR4_READ_SHADOW 0x00006006
+#define VMCS_EXIT_QUALIFICATION 0x00006400
+#define VMCS_GUEST_LINEAR_ADDRESS 0x0000640a
 
 // VMCS Host State Fields.
 #define VMCS_HOST_ES_SELECTOR 0x00000c00
@@ -349,6 +512,11 @@
 #define VMCS_GUEST_IA32_PAT 0x00002804
 #define VMCS_GUEST_IA32_EFER 0x00002806
 #define VMCS_GUEST_IA32_PERF_GLOBAL_CTRL 0x00002808
+#define VMCS_GUEST_PDPTR0 0x0000280a
+#define VMCS_GUEST_PDPTR1 0x0000280c
+#define VMCS_GUEST_PDPTR2 0x0000280e
+#define VMCS_GUEST_PDPTR3 0x00002810
+#define VMCS_GUEST_BNDCFGS 0x00002812
 #define VMCS_GUEST_ES_SELECTOR 0x00000800
 #define VMCS_GUEST_CS_SELECTOR 0x00000802
 #define VMCS_GUEST_SS_SELECTOR 0x00000804
@@ -375,8 +543,8 @@
 #define VMCS_GUEST_GS_ACCESS_RIGHTS 0x0000481e
 #define VMCS_GUEST_LDTR_ACCESS_RIGHTS 0x00004820
 #define VMCS_GUEST_TR_ACCESS_RIGHTS 0x00004822
-#define VMCS_GUEST_ACTIVITY_STATE 0x00004824
-#define VMCS_GUEST_INTERRUPTIBILITY_INFO 0x00004826
+#define VMCS_GUEST_ACTIVITY_STATE 0x00004826
+#define VMCS_GUEST_INTERRUPTIBILITY_INFO 0x00004824
 #define VMCS_GUEST_SYSENTER_CS 0x0000482a
 #define VMCS_GUEST_CR0 0x00006800
 #define VMCS_GUEST_CR3 0x00006802
@@ -408,16 +576,47 @@
 #define VMCB_CTRL_INTERCEPT_VEC4 0x10
 // Bits 0-9: intercept VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT, RDTSCP, ICEBP, WBINVD.
 #define VMCB_CTRL_INTERCEPT_VEC4_ALL (0x3ff)
+// The last of the 32-bit intercept vectors, which start at offset 0.
+#define VMCB_CTRL_INTERCEPT_VEC5 0x14
 
+// Intercept bits in VMCB_CTRL_INTERCEPT_VEC3 (offset 0x0c)
+#define VMCB_INTERCEPT_INTR (1U << 0)
+#define VMCB_INTERCEPT_NMI (1U << 1)
+#define VMCB_INTERCEPT_VINTR (1U << 4)
+#define VMCB_INTERCEPT_IRET (1U << 20)
+#define VMCB_INTERCEPT_IOIO_PROT (1U << 27)
+#define VMCB_INTERCEPT_MSR_PROT (1U << 28)
+
+#define VMCB_CTRL_IOPM_BASE_PA 0x040
+#define VMCB_CTRL_MSRPM_BASE_PA 0x048
 #define VMCB_CTRL_ASID 0x058
+#define VMCB_CTRL_INT_CTL 0x060
+#define VMCB_CTRL_INT_VECTOR 0x064
+#define VMCB_CTRL_INT_STATE 0x068
 #define VMCB_EXIT_CODE 0x070
 #define VMCB_EXITINFO2 0x080
+
+// VMCB int_ctl bits (offset 0x60), per AMD APM Vol. 2 Appendix B.
+#define VMCB_INT_CTL_V_TPR_MASK 0x0fU
+#define VMCB_INT_CTL_V_IRQ (1U << 8)
+#define VMCB_INT_CTL_V_GIF (1U << 9)
+#define VMCB_INT_CTL_V_NMI_PENDING (1U << 11)
+#define VMCB_INT_CTL_V_NMI_BLOCKING (1U << 12)
+#define VMCB_INT_CTL_V_INTR_PRIO_SHIFT 16
+#define VMCB_INT_CTL_V_INTR_PRIO_MASK (0x0fU << VMCB_INT_CTL_V_INTR_PRIO_SHIFT)
+#define VMCB_INT_CTL_V_IGN_TPR (1U << 20)
+#define VMCB_INT_CTL_V_INTR_MASKING (1U << 24)
+#define VMCB_INT_CTL_V_GIF_ENABLE (1U << 25)
+#define VMCB_INT_CTL_V_NMI_ENABLE (1U << 26)
 
 // NP_ENABLE is actually 1 byte, but the 7 following bytes are reserved, so it's okay
 #define VMCB_CTRL_NP_ENABLE 0x090
 #define VMCB_CTRL_NPT_ENABLE_BIT 0
 
+#define VMCB_CTRL_EVENT_INJ 0x0a8
 #define VMCB_CTRL_N_CR3 0x0b0
+// The RIP of the instruction following the intercepted one (if the CPU supports NRIPS).
+#define VMCB_CTRL_NEXT_RIP 0x0c8
 
 // Guest State Area (starts at 0x400)
 #define VMCB_GUEST_ES_SEL 0x400
@@ -475,10 +674,13 @@
 #define VMCB_GUEST_DEBUGCTL 0x670
 #define VMCB_RAX 0x5f8
 
-// SVM Segment Attribute Defines
-#define SVM_ATTR_G (1 << 15)
-#define SVM_ATTR_DB (1 << 14)
-#define SVM_ATTR_L (1 << 13)
+// SVM Segment Attribute Defines.
+// The VMCB stores segment attributes in a compressed 12-bit format: bits 0-7 hold
+// descriptor bits 40-47 (type, S, DPL, P) and bits 8-11 hold descriptor bits 52-55
+// (AVL, L, D/B, G). See AMD APM vol. 2, "VMCB Layout, State Save Area".
+#define SVM_ATTR_G (1 << 11)
+#define SVM_ATTR_DB (1 << 10)
+#define SVM_ATTR_L (1 << 9)
 #define SVM_ATTR_P (1 << 7)
 #define SVM_ATTR_S (1 << 4)
 // Type bits.
@@ -509,6 +711,7 @@
 #define KVM_GUEST_MEM_SIZE (KVM_GUEST_PAGES * KVM_PAGE_SIZE)
 #define SZ_4K 0x00001000
 #define SZ_64K 0x00010000
+#define SZ_2M 0x00200000ULL
 #define GENMASK_ULL(h, l)                   \
 	(((~0ULL) - (1ULL << (l)) + 1ULL) & \
 	 (~0ULL >> (63 - (h))))
@@ -532,7 +735,31 @@
 // Location of the SYZOS guest code. Name shared with x86 SYZOS.
 #define SYZOS_ADDR_EXECUTOR_CODE 0xeeee8000
 #define ARM64_ADDR_SCRATCH_CODE 0xeeef0000
-#define ARM64_ADDR_EL1_STACK_BOTTOM 0xffff1000
+// EL1 stacks, one page per vCPU (KVM_MAX_VCPU pages). Each vCPU starts with SP_EL1 128 bytes
+// below the top of its page.
+#define ARM64_ADDR_EL1_STACK_BOTTOM 0xffff1000ULL
+#define ARM64_ADDR_EL1_STACK(cpu) (ARM64_ADDR_EL1_STACK_BOTTOM + ((cpu) + 1) * KVM_PAGE_SIZE - 128)
+// EL2 stacks, one page per vCPU (KVM_MAX_VCPU pages), used when KVM_ARM_VCPU_HAS_EL2 is enabled.
+#define ARM64_ADDR_EL2_STACK_BOTTOM 0xffff8000ULL
+#define ARM64_ADDR_EL2_STACK(cpu) (ARM64_ADDR_EL2_STACK_BOTTOM + ((cpu) + 1) * KVM_PAGE_SIZE - 128)
+// Identity-mapped Stage-1 page tables (10 pages: L1, two L2 tables, seven L3 tables).
+#define ARM64_ADDR_PT_BASE 0xfff00000ULL
+#define ARM64_PT_PAGES 10
+
+// Stage-1 translation table descriptor flags (4KB granule).
+#define ARM64_PTE_TYPE_TABLE (3ULL << 0)
+#define ARM64_PTE_TYPE_PAGE (3ULL << 0)
+#define ARM64_PTE_ATTRINDX(idx) ((uint64)(idx) << 2)
+#define ARM64_PTE_RDONLY (1ULL << 7) // AP[2]: 1 = read-only, 0 = read/write (with AP[1] = 0).
+#define ARM64_PTE_SHARED (3ULL << 8) // Inner Shareable (SH[1:0] = 0b11).
+#define ARM64_PTE_AF (1ULL << 10) // Access Flag.
+#define ARM64_PTE_PXN (1ULL << 53) // Privileged Execute-Never (EL1&0 / EL2&0).
+#define ARM64_PTE_UXN (1ULL << 54) // Unprivileged Execute-Never (XN in EL2 E2H=0).
+
+// MAIR_ELx attributes: Attr0 = Device-nGnRnE (0x00), Attr1 = Normal WBWA (0xff).
+#define ARM64_MAIR_IDX_DEVICE 0
+#define ARM64_MAIR_IDX_NORMAL 1
+#define ARM64_MAIR_VALUE 0xff00ULL
 
 // GICv3 ITS tables.
 #define ITS_MAX_DEVICES 16
@@ -567,5 +794,35 @@
 #define RISCV64_ADDR_UEXIT (RISCV64_ADDR_EXIT + 256)
 
 #endif // RISCV64 SYZOS definitions
+
+// LOONG64 SYZOS definitions.
+#if GOARCH_loong64
+// The loong64 target uses 16 KiB pages. This fixed layout requires the KVM
+// host page size to divide 16 KiB; hosts configured for 64 KiB pages are not
+// supported. Do not reuse the global 4 KiB KVM_PAGE_SIZE for Loong64 SYZOS
+// layout or memory-region sizing.
+#define LOONG64_KVM_PAGE_SIZE (16 << 10)
+// Keep absolute guest memory near other arches (~4 MiB).
+#define LOONG64_KVM_GUEST_PAGES 256
+#define LOONG64_KVM_GUEST_MEM_SIZE (LOONG64_KVM_GUEST_PAGES * LOONG64_KVM_PAGE_SIZE)
+
+// Write to this page to trigger a page fault and stop KVM_RUN.
+// Chosen to match the unmapped high-GPA style used by riscv64/arm64 and to stay
+// clear of the low identity-mapped region used by syz_kvm_setup_cpu$loong64.
+#define LOONG64_ADDR_EXIT 0x40000000
+// Dedicated address within the exit page for the uexit command.
+#define LOONG64_ADDR_UEXIT (LOONG64_ADDR_EXIT + 256)
+// Two writable pages with KVM_MEM_LOG_DIRTY_PAGES explicitly set.
+#define LOONG64_ADDR_DIRTY_PAGES (LOONG64_ADDR_EXIT + LOONG64_KVM_PAGE_SIZE)
+// Per-VCPU user API payload pages.
+#define LOONG64_ADDR_USER_CODE 0x80000000
+// Location of the SYZOS guest code. Name shared with other SYZOS arches.
+#define SYZOS_ADDR_EXECUTOR_CODE (LOONG64_ADDR_USER_CODE + KVM_MAX_VCPU * LOONG64_KVM_PAGE_SIZE)
+// Scratch page reserved for future runtime-generated guest code.
+#define LOONG64_ADDR_SCRATCH_CODE (SYZOS_ADDR_EXECUTOR_CODE + 4 * LOONG64_KVM_PAGE_SIZE)
+// Per-VCPU stack base (one page per VCPU).
+#define LOONG64_ADDR_STACK_BASE (LOONG64_ADDR_SCRATCH_CODE + LOONG64_KVM_PAGE_SIZE)
+
+#endif // LOONG64 SYZOS definitions
 
 #endif // EXECUTOR_KVM_H

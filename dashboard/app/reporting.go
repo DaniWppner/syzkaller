@@ -242,7 +242,7 @@ var notificationGenerators = []func(context.Context, *Bug, *Reporting,
 		if len(bug.Commits) == 0 &&
 			bug.canBeObsoleted(ctx) &&
 			timeSince(ctx, bug.LastActivity) > notifyResendPeriod &&
-			timeSince(ctx, bug.LastTime) > bug.obsoletePeriod(ctx) {
+			timeSince(ctx, bug.lastPresentTime()) > bug.obsoletePeriod(ctx) {
 			log.Infof(ctx, "%v: obsoleting: %v", bug.Namespace, bug.Title)
 			why := bugObsoletionReason(bug)
 			return createNotification(ctx, dashapi.BugNotifObsoleted, false, string(why), bug, reporting, bugReporting)
@@ -347,6 +347,15 @@ func (bug *Bug) canBeObsoleted(ctx context.Context) bool {
 	return false
 }
 
+// lastPresentTime returns the last time the bug was observed to still be present:
+// either its last crash, or when AI fix bisection verified that it is not fixed yet.
+func (bug *Bug) lastPresentTime() time.Time {
+	if bug.AIBisectFix.StillPresent && bug.AIBisectFix.Finished.After(bug.LastTime) {
+		return bug.AIBisectFix.Finished
+	}
+	return bug.LastTime
+}
+
 func (bug *Bug) obsoletePeriod(ctx context.Context) time.Duration {
 	period := never
 	config := getConfig(ctx)
@@ -389,8 +398,7 @@ func (bug *Bug) managerConfig(ctx context.Context) *ConfigManager {
 	if len(bug.HappenedOn) != 1 {
 		return nil
 	}
-	mgr := getNsConfig(ctx, bug.Namespace).Managers[bug.HappenedOn[0]]
-	return &mgr
+	return new(getNsConfig(ctx, bug.Namespace).Managers[bug.HappenedOn[0]])
 }
 
 func (bug *Bug) manuallyUpstreamed(name string) bool {
@@ -496,7 +504,10 @@ func reproStr(level dashapi.ReproLevel) string {
 func createBugReport(ctx context.Context, bug *Bug, crash *Crash, crashKey *db.Key,
 	bugReporting *BugReporting, reporting *Reporting) (*dashapi.BugReport, error) {
 	var job *Job
-	if bug.BisectCause == BisectYes || bug.BisectCause == BisectInconclusive || bug.BisectCause == BisectHorizont {
+	// An AI bisection result takes priority over the syz-ci ones (see Bug.AIBisectCause),
+	// even if it has no commits to report: the syz-ci bisection is not reported then either.
+	if !bug.AIBisectCause.present() &&
+		(bug.BisectCause == BisectYes || bug.BisectCause == BisectInconclusive || bug.BisectCause == BisectHorizont) {
 		// If we have bisection results, report the crash/repro used for bisection.
 		causeBisect, err := queryBestBisection(ctx, bug, JobBisectCause)
 		if err != nil {
@@ -524,12 +535,39 @@ func createBugReport(ctx context.Context, bug *Bug, crash *Crash, crashKey *db.K
 	if err != nil {
 		return nil, err
 	}
-	if job != nil {
-		cause, emails := bisectFromJob(ctx, job)
-		rep.BisectCause = cause
-		rep.Maintainers = append(rep.Maintainers, emails...)
+	var emails []string
+	if res := &bug.AIBisectCause; len(res.Commits) != 0 {
+		rep.BisectCause, emails = aiBisectReport(ctx, res)
+	} else if job != nil {
+		rep.BisectCause, emails = bisectFromJob(ctx, job)
 	}
+	for _, addr := range bug.UNCC {
+		emails = email.RemoveFromEmailList(emails, addr)
+	}
+	rep.Maintainers = append(rep.Maintainers, emails...)
+	rep.AIPatch = bug.aiPatchCandidate(ctx)
 	return rep, nil
+}
+
+// aiBisectReport converts an AI bisection result that has commits to the form used in bug reports,
+// and returns the email addresses to CC (the author and commit CCs for a single commit, or the
+// commit authors when multiple candidate commits are present).
+func aiBisectReport(ctx context.Context, res *BugAIBisect) (*dashapi.BisectResult, []string) {
+	bisect := &dashapi.BisectResult{
+		LogLink: fmt.Sprintf("%v/ai_job?id=%v", appURL(ctx), res.JobID),
+		AI:      true,
+	}
+	var emails []string
+	for _, com := range res.Commits {
+		bisect.Commits = append(bisect.Commits, com.toDashapi())
+		emails = append(emails, com.Author)
+	}
+	if len(bisect.Commits) == 1 {
+		bisect.Commit = bisect.Commits[0]
+		bisect.Commits = nil
+		emails = append(emails, strings.Split(res.Commits[0].CC, "|")...)
+	}
+	return bisect, sanitizeCC(ctx, email.MergeEmailLists(emails))
 }
 
 // crashBugReport fills in crash and build related fields into *dashapi.BugReport.
@@ -589,6 +627,7 @@ func crashBugReport(ctx context.Context, bug *Bug, crash *Crash, crashKey *db.Ke
 		ReportElements:  &dashapi.ReportElements{GuiltyFiles: crash.ReportElements.GuiltyFiles},
 		ReproIsRevoked:  crash.ReproIsRevoked,
 	}
+	rep.TestCommandDisabled = getNsConfig(ctx, bug.Namespace).testCommandDisabled(reporting.Name) != nil
 	rep.ReproCLink = externalLink(ctx, textReproC, crash.ReproC)
 	rep.ReproC, _, err = getText(ctx, textReproC, crash.ReproC)
 	if err != nil {
@@ -621,6 +660,12 @@ func crashBugReport(ctx context.Context, bug *Bug, crash *Crash, crashKey *db.Ke
 			rep.LabelMessages = map[string]string{}
 		}
 		rep.LabelMessages[label.String()] = text
+	}
+	for _, label := range bug.visibleLabels(reporting.AccessLevel) {
+		rep.Labels = append(rep.Labels, dashapi.BugLabel{
+			Label: string(label.Label),
+			Value: label.Value,
+		})
 	}
 	if err := fillBugReport(ctx, rep, bug, bugReporting, build); err != nil {
 		return nil, err
@@ -679,6 +724,15 @@ func fillBugReport(ctx context.Context, rep *dashapi.BugReport, bug *Bug, bugRep
 	rep.KernelConfigLink = externalLink(ctx, textKernelConfig, build.KernelConfig)
 	rep.SyzkallerCommit = build.SyzkallerCommit
 	rep.NoRepro = build.Type == BuildFailed
+	if rc := &bug.AIRootCause; rc.Summary != "" {
+		rep.AIRootCause = &dashapi.AIRootCause{
+			Summary:      rc.Summary,
+			Analysis:     loadAIRootCauseAnalysis(ctx, bug),
+			Link:         aiRootCauseLink(ctx, bugReporting.ID),
+			KernelRepo:   rc.KernelRepo,
+			KernelCommit: rc.KernelCommit,
+		}
+	}
 	for _, item := range bug.LabelValues(SubsystemLabel) {
 		rep.Subsystems = append(rep.Subsystems, dashapi.BugSubsystem{
 			Name:  item.Value,
@@ -913,13 +967,13 @@ func checkDupBug(ctx context.Context, cmd *dashapi.BugUpdate, bug *Bug, bugKey, 
 		if bugReporting.Name == dupReporting.Name {
 			return nil, false, "Can't dup bug to itself.", nil
 		}
-		return nil, false, fmt.Sprintf("Can't dup bug to itself in different reporting (%v->%v).\n"+
-			"Please dup syzbot bugs only onto syzbot bugs for the same kernel/reporting.",
+		return nil, false, fmt.Sprintf(`Can't dup bug to itself in different reporting (%v->%v).
+Please dup syzbot bugs only onto syzbot bugs for the same kernel/reporting.`,
 			bugReporting.Name, dupReporting.Name), nil
 	}
 	if bug.Namespace != dup.Namespace {
-		return nil, false, fmt.Sprintf("Duplicate bug corresponds to a different kernel (%v->%v).\n"+
-			"Please dup syzbot bugs only onto syzbot bugs for the same kernel.",
+		return nil, false, fmt.Sprintf(`Duplicate bug corresponds to a different kernel (%v->%v).
+Please dup syzbot bugs only onto syzbot bugs for the same kernel.`,
 			bug.Namespace, dup.Namespace), nil
 	}
 	if !allowCrossReportingDup(ctx, bug, dup, bugReporting, dupReporting) {
@@ -1083,6 +1137,8 @@ func incomingCommandCmd(ctx context.Context, now time.Time, cmd *dashapi.BugUpda
 		stateEnt.Sent++
 		if bugReporting.Reported.IsZero() {
 			bugReporting.Reported = now
+			// The new stage may make the bug eligible for more AI workflows, don't wait for the daily check.
+			bug.AIJobCheck = 0
 		}
 		if bugReporting.OnHold.IsZero() && cmd.OnHold {
 			bugReporting.OnHold = now
@@ -1368,19 +1424,27 @@ func loadFullBugInfo(ctx context.Context, bug *Bug, bugKey *db.Key,
 		return nil, fmt.Errorf("failed to find the reporting object")
 	}
 	ret := &dashapi.FullBugInfo{}
-	// Query bisections.
-	var err error
-	if bug.BisectCause > BisectPending {
-		ret.BisectCause, err = prepareBisectionReport(ctx, bug, JobBisectCause, reporting)
-		if err != nil {
-			return nil, err
+	// Query bisections. AI bisection results take priority over syz-ci ones (see Bug.AIBisectCause).
+	bisection := func(res *BugAIBisect, syzCI BisectStatus, jobType JobType) (*dashapi.BugReport, error) {
+		if !res.present() {
+			if syzCI <= BisectPending {
+				return nil, nil
+			}
+			return prepareBisectionReport(ctx, bug, jobType, reporting)
 		}
+		if len(res.Commits) == 0 {
+			return nil, nil
+		}
+		return prepareAIBisectionReport(ctx, bug, res, jobType, bugReporting, reporting)
 	}
-	if bug.BisectFix > BisectPending {
-		ret.BisectFix, err = prepareBisectionReport(ctx, bug, JobBisectFix, reporting)
-		if err != nil {
-			return nil, err
-		}
+	var err error
+	ret.BisectCause, err = bisection(&bug.AIBisectCause, bug.BisectCause, JobBisectCause)
+	if err != nil {
+		return nil, err
+	}
+	ret.BisectFix, err = bisection(&bug.AIBisectFix, bug.BisectFix, JobBisectFix)
+	if err != nil {
+		return nil, err
 	}
 	// Query the fix candidate.
 	if bug.FixCandidateJob != "" {
@@ -1460,6 +1524,52 @@ func prepareBisectionReport(ctx context.Context, bug *Bug, jobType JobType,
 		return ret, nil
 	}
 	return nil, nil
+}
+
+func prepareAIBisectionReport(ctx context.Context, bug *Bug, res *BugAIBisect, jobType JobType,
+	bugReporting *BugReporting, reporting *Reporting) (*dashapi.BugReport, error) {
+	crash, crashKey, err := aiBisectCrash(ctx, bug, res)
+	if err != nil {
+		return nil, err
+	}
+	rep, err := crashBugReport(ctx, bug, crash, crashKey, bugReporting, reporting)
+	if err != nil {
+		return nil, err
+	}
+	rep.Type = jobType.toDashapiReportType()
+	bisect, emails := aiBisectReport(ctx, res)
+	bisect.Fix = jobType == JobBisectFix
+	if jobType == JobBisectCause {
+		rep.BisectCause = bisect
+	} else {
+		rep.BisectFix = bisect
+	}
+	for _, addr := range bug.UNCC {
+		emails = email.RemoveFromEmailList(emails, addr)
+	}
+	rep.Maintainers = append(rep.Maintainers, emails...)
+	if res.KernelRepo != "" {
+		rep.KernelRepo = res.KernelRepo
+	}
+	return rep, nil
+}
+
+// aiBisectCrash returns the crash the AI bisection job ran on. If the crash is not known
+// (see BugAIBisect.CrashID) or does not exist anymore, it returns the crash that would be reported
+// for the bug now, which may have happened on a different kernel.
+func aiBisectCrash(ctx context.Context, bug *Bug, res *BugAIBisect) (*Crash, *db.Key, error) {
+	if res.CrashID != 0 {
+		crashKey := db.NewKey(ctx, "Crash", "", res.CrashID, bug.key(ctx))
+		crash := new(Crash)
+		err := db.Get(ctx, crashKey, crash)
+		if err == nil {
+			return crash, crashKey, nil
+		}
+		if err != db.ErrNoSuchEntity {
+			return nil, nil, fmt.Errorf("failed to get crash %v: %w", res.CrashID, err)
+		}
+	}
+	return findCrashForBug(ctx, bug)
 }
 
 type crashWithKey struct {

@@ -7,16 +7,21 @@
 package grepper
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/syzkaller/pkg/aflow"
+	"github.com/google/syzkaller/pkg/osutil"
 	"github.com/google/syzkaller/pkg/vcs"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGrepper(t *testing.T) {
-	repo := vcs.MakeTestRepo(t, t.TempDir())
+	repo := vcs.MakeTestRepo(t, osutil.SandboxTempDir(t))
 	repo.CommitChangeset("description",
 		vcs.FileContent{
 			File: "foo.c",
@@ -86,17 +91,21 @@ foo.c-6-	line;
 		args{Expression: "barfoo"},
 		func(got results) {
 			assert.True(t, strings.Contains(got.Output,
-				"Full output is too long, showing 500 out of 3999 lines."),
+				"Full output is too long, showing 200 out of 3999 lines."),
 				"%v", got)
-			assert.Equal(t, 505, strings.Count(got.Output, "\n"))
+			assert.True(t, strings.Contains(got.Output, `
+Number of matching lines per file (1 files in total):
+overflow.c:1000
+`), "%v", got)
+			assert.Equal(t, 208, strings.Count(got.Output, "\n"))
 		},
 		"")
 
 	aflow.TestTool(t, Tool,
 		state{KernelSrc: repo.Dir},
 		args{Expression: "something that never appears"},
-		results{},
-		"no matches")
+		results{Output: "no matches"},
+		"")
 
 	aflow.TestTool(t, Tool,
 		state{KernelSrc: repo.Dir},
@@ -106,7 +115,7 @@ foo.c-6-	line;
 
 	aflow.TestTool(t, Tool,
 		state{KernelSrc: repo.Dir},
-		args{Expression: "foobar", PathPrefix: "foo.c"},
+		args{Expression: "foobar", PathPrefixes: []string{"", "foo.c"}},
 		results{Output: `foo.c=2=int some_func(void)
 --
 foo.c-4-	line;
@@ -117,12 +126,82 @@ foo.c-6-	line;
 
 	aflow.TestTool(t, Tool,
 		state{KernelSrc: repo.Dir},
+		args{Expression: "foobar", PathPrefixes: []string{""}},
+		results{Output: `bar.c=2=int another_func(int) {
+bar.c:3:	foobar;
+bar.c-4-}
+--
+foo.c=2=int some_func(void)
+--
+foo.c-4-	line;
+foo.c:5:	foobar;
+foo.c-6-	line;
+`},
+		"")
+
+	aflow.TestTool(t, Tool,
+		state{KernelSrc: repo.Dir},
+		args{Expression: "foobar|aaaaa", PathPrefixes: []string{"bar.c", "foo.c"}},
+		results{Output: `bar.c=2=int another_func(int) {
+bar.c:3:	foobar;
+bar.c-4-}
+--
+foo.c=2=int some_func(void)
+--
+foo.c-4-	line;
+foo.c:5:	foobar;
+foo.c-6-	line;
+`},
+		"")
+
+	aflow.TestTool(t, Tool,
+		state{KernelSrc: repo.Dir},
 		args{Expression: "->root"},
-		results{},
-		"no matches")
+		results{Output: "no matches"},
+		"")
 	aflow.TestTool(t, Tool,
 		state{KernelSrc: repo.Dir},
 		args{Expression: `-\>root`},
-		results{},
-		"no matches")
+		results{Output: "no matches"},
+		"")
+}
+
+func TestGrepperManyFiles(t *testing.T) {
+	repo := vcs.MakeTestRepo(t, osutil.SandboxTempDir(t))
+	var files []vcs.FileContent
+	for i := range 150 {
+		files = append(files, vcs.FileContent{
+			File:    fmt.Sprintf("file%03d.c", i),
+			Content: strings.Repeat("match;\n\n\n", 5),
+		})
+	}
+	repo.CommitChangeset("description", files...)
+
+	aflow.TestTool(t, Tool,
+		state{KernelSrc: repo.Dir},
+		args{Expression: "match"},
+		func(got results) {
+			assert.True(t, strings.Contains(got.Output, `
+Number of matching lines per file (150 files in total):
+file000.c:5
+file001.c:5
+`), "%v", got)
+			assert.True(t, strings.Contains(got.Output, `
+file049.c:5
+... and 100 more files
+`), "%v", got)
+			assert.False(t, strings.Contains(got.Output, "file050.c:5"), "%v", got)
+		},
+		"")
+}
+
+func TestGrepperSandbox(t *testing.T) {
+	osutil.RequireSandbox(t)
+	repo := vcs.MakeTestRepo(t, osutil.SandboxTempDir(t))
+	cfg := filepath.Join(repo.Dir, ".git", "config")
+	require.NoError(t, os.Chown(cfg, 0, 0))
+	require.NoError(t, os.Chmod(cfg, 0600))
+	_, err := aflow.TestToolRun(Tool, map[string]any{"KernelSrc": repo.Dir}, map[string]any{"Expression": "foo"})
+	require.Error(t, err)
+	assert.Contains(t, osutil.VerboseMessage(err), "Permission denied")
 }

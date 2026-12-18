@@ -102,10 +102,19 @@ func (fu fuchsia) clean(params Params) error {
 func runSandboxed(timeout time.Duration, dir, command string, arg ...string) ([]byte, error) {
 	cmd := osutil.Command(command, arg...)
 	cmd.Dir = dir
-	if err := osutil.Sandbox(cmd, true, false); err != nil {
-		return nil, err
+	var roPaths []string
+	if syzDir, err := syzRoot(); err == nil {
+		roPaths = append(roPaths, syzDir)
 	}
-	return osutil.Run(timeout, cmd)
+	if target := targets.Get(targets.Fuchsia, targets.AMD64); target != nil {
+		roPaths = append(roPaths, target.ToolchainDirs()...)
+	}
+	if err := osutil.Sandbox(cmd, osutil.SandboxAllowNet(),
+		osutil.SandboxMountRW(dir), osutil.SandboxMountRO(roPaths...)); err != nil {
+		return nil, &InfraError{Title: err.Error()}
+	}
+	out, err := osutil.Run(timeout, cmd)
+	return out, BwrapInfraError(err)
 }
 
 // genSSHKeys generates a pair of ssh keys inside the given directory, named key and key.pub.

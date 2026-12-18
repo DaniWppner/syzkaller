@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,6 +36,8 @@ type Derived struct {
 	// Full paths to binaries we are going to use:
 	ExecprogBin string
 	ExecutorBin string
+
+	ReproduceOnlyRe *regexp.Regexp // Compiled ReproduceOnly (nil if unset).
 
 	Syscalls      []int
 	NoMutateCalls map[int]bool // Set of IDs of syscalls which should not be mutated.
@@ -176,13 +179,16 @@ func Complete(cfg *Config) error {
 	default:
 		return fmt.Errorf("config param sandbox must contain one of none/setuid/namespace/android")
 	}
+	if err := cfg.completeHTTPPublicURL(); err != nil {
+		return err
+	}
 	if err := cfg.checkSSHParams(); err != nil {
 		return err
 	}
 	cfg.CompleteKernelDirs()
 
 	if err := cfg.completeServices(); err != nil {
-		return nil
+		return err
 	}
 
 	if cfg.FuzzingVMs < 0 {
@@ -208,6 +214,9 @@ func Complete(cfg *Config) error {
 	if err != nil {
 		return err
 	}
+	if err := cfg.completeReproduceOnly(); err != nil {
+		return err
+	}
 	if err := cfg.completeFocusAreas(); err != nil {
 		return err
 	}
@@ -219,6 +228,24 @@ func Complete(cfg *Config) error {
 	}
 
 	return nil
+}
+
+func (cfg *Config) completeReproduceOnly() error {
+	cfg.ReproduceOnlyRe = nil
+	if len(cfg.ReproduceOnly) == 0 {
+		return nil
+	}
+	// Join the regexps into one alternation so a title matches if any of them does.
+	parts := make([]string, len(cfg.ReproduceOnly))
+	for i, str := range cfg.ReproduceOnly {
+		if _, err := regexp.Compile(str); err != nil {
+			return fmt.Errorf("failed to compile reproduce_only regexp %q: %w", str, err)
+		}
+		parts[i] = "(?:" + str + ")"
+	}
+	var err error
+	cfg.ReproduceOnlyRe, err = regexp.Compile(strings.Join(parts, "|"))
+	return err
 }
 
 func (cfg *Config) completeServices() error {
@@ -281,6 +308,25 @@ func checkNonEmpty(fields ...string) error {
 			return fmt.Errorf("config param %v is empty", fields[i+1])
 		}
 	}
+	return nil
+}
+
+// completeHTTPPublicURL validates the http_public_url config param and normalizes it
+// (e.g. escapes special characters in the path).
+func (cfg *Config) completeHTTPPublicURL() error {
+	if cfg.HTTPPublicURL == "" {
+		return nil
+	}
+	u, err := url.Parse(cfg.HTTPPublicURL)
+	if err != nil {
+		return fmt.Errorf("bad config param http_public_url: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("bad config param http_public_url: %q, want http(s)://host[:port][/path]",
+			cfg.HTTPPublicURL)
+	}
+	cfg.HTTPPublicURL = u.String()
 	return nil
 }
 

@@ -9,8 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -53,20 +53,10 @@ func (repo *SeriesRepository) GetByExtID(ctx context.Context, extID string) (*Se
 
 var ErrSeriesExists = errors.New("the series already exists")
 
-// Insert checks whether there already exists a series with the same ExtID.
-// Since Patch content is stored elsewhere, we do not demand it be filled out before calling Insert().
-// Instead, Insert() obtains this data via a callback.
-func (repo *SeriesRepository) Insert(ctx context.Context, series *Series,
-	queryPatches func() ([]*Patch, error)) error {
-	var patches []*Patch
-	var patchesErr error
-	var patchesOnce sync.Once
-	doQueryPatches := func() {
-		if queryPatches == nil {
-			return
-		}
-		patches, patchesErr = queryPatches()
-	}
+// Insert saves the series together with its patches.
+// It returns ErrSeriesExists if a series with the same ExtID already exists.
+// Insert fills in series.ID (if it's empty) and the ID/SeriesID fields of the patches.
+func (repo *SeriesRepository) Insert(ctx context.Context, series *Series, patches []*Patch) error {
 	if series.ID == "" {
 		series.ID = uuid.NewString()
 	}
@@ -85,11 +75,6 @@ func (repo *SeriesRepository) Insert(ctx context.Context, series *Series,
 				return ErrSeriesExists
 			} else if iterErr != iterator.Done {
 				return iterErr
-			}
-			// Query patches (once).
-			patchesOnce.Do(doQueryPatches)
-			if patchesErr != nil {
-				return patchesErr
 			}
 			// Save the objects.
 			var stmts []*spanner.Mutation
@@ -245,28 +230,42 @@ WHERE SEARCH(Patches.TitleTokens, @name)
 }
 
 func (repo *SeriesRepository) ListAllVersions(ctx context.Context, title string) ([]*Series, error) {
+	if title == "" {
+		return nil, nil
+	}
 	ro := repo.client.ReadOnlyTransaction()
 	defer ro.Close()
 	return readEntities[Series](ctx, ro, spanner.Statement{
-		SQL: "SELECT ID, Version FROM SERIES where Title = @title ORDER BY Version",
+		SQL: "SELECT * FROM Series WHERE Title = @title ORDER BY Version, PublishedAt",
 		Params: map[string]any{
 			"title": title,
 		},
 	})
 }
 
+// ListPreviousVersions returns the lower versions of the series that were published no later than it.
+// nolint: dupl
 func (repo *SeriesRepository) ListPreviousVersions(ctx context.Context, series *Series) ([]*Series, error) {
-	ro := repo.client.ReadOnlyTransaction()
-	defer ro.Close()
-	return readEntities[Series](ctx, ro, spanner.Statement{
-		SQL: "SELECT * FROM Series WHERE Title = @title " +
-			"AND PublishedAt <= @publishedAt AND Version < @version ORDER BY Version",
-		Params: map[string]any{
-			"title":       series.Title,
-			"publishedAt": series.PublishedAt,
-			"version":     series.Version,
-		},
+	return repo.listVersions(ctx, series.Title, func(v *Series) bool {
+		return v.Version < series.Version && !v.PublishedAt.After(series.PublishedAt)
 	})
+}
+
+// ListNewerVersions returns the higher versions of the series that were published no earlier than it.
+// nolint: dupl
+func (repo *SeriesRepository) ListNewerVersions(ctx context.Context, series *Series) ([]*Series, error) {
+	return repo.listVersions(ctx, series.Title, func(v *Series) bool {
+		return v.Version > series.Version && !v.PublishedAt.Before(series.PublishedAt)
+	})
+}
+
+func (repo *SeriesRepository) listVersions(ctx context.Context, title string,
+	keep func(*Series) bool) ([]*Series, error) {
+	all, err := repo.ListAllVersions(ctx, title)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(v *Series) bool { return !keep(v) }), nil
 }
 
 func (repo *SeriesRepository) querySessions(ctx context.Context, ro *spanner.ReadOnlyTransaction,

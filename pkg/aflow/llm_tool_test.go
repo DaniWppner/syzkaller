@@ -29,7 +29,6 @@ func TestLLMTool(t *testing.T) {
 				&LLMTool[inputs, DefaultLLMArgs]{
 					Name:        "researcher",
 					Model:       "sub-agent-model",
-					TaskType:    FormalReasoningTask,
 					Description: "researcher description",
 					Instruction: "researcher instruction",
 					Prompt:      `{{.Question}}`,
@@ -115,6 +114,17 @@ func TestLLMTool(t *testing.T) {
 					},
 				},
 			},
+			// Sub-agent request blocked by safety filters/guardrails should return BadCallError to the parent agent.
+			backend.Part{
+				FunctionCall: &backend.FunctionCall{
+					ID:   "id5",
+					Name: "researcher",
+					Args: map[string]any{
+						"Question": "Blocked question?",
+					},
+				},
+			},
+			&backend.BlockedError{Err: fmt.Errorf("request blocked: OTHER")},
 			// Main returns result.
 			backend.Part{Text: "YES"},
 		},
@@ -133,7 +143,6 @@ func researcherAgent(maxIterations int) *LLMAgent {
 			&LLMTool[struct{}, DefaultLLMArgs]{
 				Name:          "researcher",
 				Model:         "sub-agent-model",
-				TaskType:      FormalReasoningTask,
 				Description:   "researcher description",
 				Instruction:   "researcher instruction",
 				Prompt:        `{{.Question}}`,
@@ -256,7 +265,6 @@ func TestLLMToolValidation(t *testing.T) {
 				&StructuredLLMTool[struct{}, DefaultLLMArgs, testResult]{
 					Name:        "researcher",
 					Model:       "sub-agent-model",
-					TaskType:    FormalReasoningTask,
 					Description: "researcher description",
 					Instruction: "researcher instruction",
 					Prompt:      `{{.Question}}`,
@@ -328,7 +336,6 @@ func TestStructuredLLMToolWithJudge(t *testing.T) {
 				&StructuredLLMTool[struct{}, DefaultLLMArgs, testResult]{
 					Name:        "researcher",
 					Model:       "sub-agent-model",
-					TaskType:    FormalReasoningTask,
 					Description: "researcher description",
 					Instruction: "researcher instruction",
 					Prompt:      `{{.Question}}`,
@@ -405,7 +412,6 @@ func TestStructuredLLMToolWithJudgeWrapUp(t *testing.T) {
 				&StructuredLLMTool[struct{}, DefaultLLMArgs, testResult]{
 					Name:          "researcher",
 					Model:         "sub-agent-model",
-					TaskType:      FormalReasoningTask,
 					Description:   "researcher description",
 					Instruction:   "researcher instruction",
 					Prompt:        `{{.Question}}`,

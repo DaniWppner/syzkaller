@@ -107,6 +107,13 @@ type Build struct {
 	Commits             []string // see BuilderPoll
 	FixCommits          []Commit
 	Assets              []NewAsset
+	BuildEnv
+}
+
+type BuildEnv struct {
+	VMType      string `json:"vm_type,omitempty"`
+	MachineType string `json:"machine_type,omitempty"`
+	QemuArgs    string `json:"qemu_args,omitempty"`
 }
 
 type Commit struct {
@@ -203,14 +210,18 @@ type JobPollResp struct {
 }
 
 type JobDoneReq struct {
-	ID             string
-	Build          Build
-	Error          []byte
-	Log            []byte // bisection log
-	CrashTitle     string
-	CrashAltTitles []string
-	CrashLog       []byte
-	CrashReport    []byte
+	ID               string
+	Build            Build
+	Error            []byte
+	Log              []byte // bisection log
+	CrashTitle       string
+	CrashAltTitles   []string
+	CrashLog         []byte
+	CrashReport      []byte
+	CrashRecipients  Recipients
+	CrashGuiltyFiles []string
+	CrashCorrupted   bool
+	CrashSuppressed  bool
 	// Bisection results:
 	// If there is 0 commits:
 	//  - still happens on HEAD for fix bisection
@@ -493,6 +504,31 @@ type BugReport struct {
 	Subsystems     []BugSubsystem
 	ReportElements *ReportElements
 	LabelMessages  map[string]string // notification messages for bug labels
+	AIRootCause    *AIRootCause      // AI-generated root cause analysis (if any)
+	AIPatch        *AIPatch          // AI-generated patch that waits for a review (if any)
+	// Bug labels visible at the reporting's access level.
+	Labels []BugLabel
+	// User-initiated patch testing (the #syz test command) is disabled for the bug.
+	TestCommandDisabled bool
+}
+
+type AIRootCause struct {
+	Summary  string
+	Analysis string // full text of the analysis
+	Link     string // link to the full text of the analysis
+	// The analysis refers to source files/lines of this kernel revision.
+	KernelRepo   string
+	KernelCommit string
+}
+
+type AIPatch struct {
+	Title string
+	Link  string // link to the patch posted for review
+}
+
+type BugLabel struct {
+	Label string
+	Value string // empty for flag labels
 }
 
 type ReportElements struct {
@@ -527,13 +563,16 @@ const (
 )
 
 type BisectResult struct {
-	Commit          *Commit   // for conclusive bisection
-	Commits         []*Commit // for inconclusive bisection
+	Commit          *Commit   // for conclusive single-commit bisection
+	Commits         []*Commit // for inconclusive syz-ci or multi-commit AI bisection
 	LogLink         string
 	CrashLogLink    string
 	CrashReportLink string
 	Fix             bool
 	CrossTree       bool
+	// AI is set if the commits were identified by an AI bisection job rather than by testing.
+	// LogLink then points to the page of the AI job.
+	AI bool
 	// In case a missing backport was backported.
 	Backported *Commit
 }
@@ -1021,8 +1060,8 @@ type JobInfo struct {
 	ErrorLink        string
 	ReproCLink       string
 	ReproSyzLink     string
-	Commit           *Commit   // for conclusive bisection
-	Commits          []*Commit // for inconclusive bisection
+	Commit           *Commit   // for conclusive single-commit bisection
+	Commits          []*Commit // for inconclusive syz-ci or multi-commit AI bisection
 	Reported         bool
 	InvalidatedBy    string
 	TreeOrigin       bool

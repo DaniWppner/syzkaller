@@ -5,25 +5,25 @@ package vcs
 
 import (
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/syzkaller/pkg/debugtracer"
+	"github.com/google/syzkaller/pkg/osutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func init() {
-	// Disable sandboxing entirely because we create test repos without sandboxing.
-	os.Setenv("SYZ_DISABLE_SANDBOXING", "yes")
-}
-
 func TestGitRepo(t *testing.T) {
-	t.Parallel()
-	baseDir := t.TempDir()
+	osutil.RequireSandbox(t)
+	baseDir := osutil.SandboxTempDir(t)
 	repo1 := CreateTestRepo(t, baseDir, "repo1")
 	repo2 := CreateTestRepo(t, baseDir, "repo2")
 	repo := newGitRepo(filepath.Join(baseDir, "repo"), nil, nil)
@@ -112,8 +112,8 @@ func TestGitRepo(t *testing.T) {
 }
 
 func TestCheckoutCommitLocal(t *testing.T) {
-	t.Parallel()
-	baseDir := t.TempDir()
+	osutil.RequireSandbox(t)
+	baseDir := osutil.SandboxTempDir(t)
 
 	// Create a remote repo and a local checkout.
 	remote := CreateTestRepo(t, baseDir, "remote")
@@ -135,6 +135,52 @@ func TestCheckoutCommitLocal(t *testing.T) {
 	com, err := local.CheckoutCommit(otherRemote.Dir, want.Hash)
 	require.NoError(t, err)
 	require.Equal(t, want.Hash, com.Hash)
+}
+
+func TestGitPushCommit(t *testing.T) {
+	osutil.RequireSandbox(t)
+	baseDir := osutil.SandboxTempDir(t)
+	src := CreateTestRepo(t, baseDir, "src")
+	local := newGitRepo(filepath.Join(baseDir, "local"), nil, nil)
+	com, err := local.Poll(src.Dir, "master")
+	require.NoError(t, err)
+
+	remoteDir := filepath.Join(baseDir, "remote.git")
+	_, err = osutil.RunCmd(time.Minute, "", "git", "init", "--bare", remoteDir)
+	require.NoError(t, err)
+
+	require.NoError(t, local.PushCommit(remoteDir, com.Hash))
+
+	out, err := osutil.RunCmd(time.Minute, remoteDir, "git", "-c", "safe.directory=*",
+		"rev-parse", "refs/tags/tag-"+com.Hash)
+	require.NoError(t, err)
+	assert.Equal(t, com.Hash+"\n", string(out))
+}
+
+func TestObjectReaderSandboxed(t *testing.T) {
+	osutil.RequireSandbox(t)
+	baseDir := osutil.SandboxTempDir(t)
+	remote := CreateTestRepo(t, baseDir, "remote")
+	local := newGitRepo(filepath.Join(baseDir, "local"), nil, nil)
+	_, err := local.Poll(remote.Dir, "master")
+	require.NoError(t, err)
+
+	reader, err := local.NewObjectReader()
+	require.NoError(t, err)
+	defer reader.Close()
+
+	data, err := reader.Object("file", remote.Commits["master"]["0"].Hash)
+	require.NoError(t, err)
+	require.Equal(t, []byte("remote-master-0"), data)
+
+	data, err = reader.Object("file", remote.Commits["master"]["1"].Hash)
+	require.NoError(t, err)
+	require.Equal(t, []byte("remote-master-1"), data)
+
+	_, err = reader.Object("nonexistent", remote.Commits["master"]["1"].Hash)
+	require.ErrorIs(t, err, ErrObjectNotFound)
+
+	require.NoError(t, reader.Close())
 }
 
 func TestMetadata(t *testing.T) {
@@ -412,5 +458,303 @@ func TestBisect(t *testing.T) {
 			t.Logf("result: %+v", got)
 			t.FailNow()
 		}
+	}
+}
+
+func TestAddLocalRepo(t *testing.T) {
+	baseDir := t.TempDir()
+	self := filepath.Join(baseDir, "self")
+	local := filepath.Join(baseDir, "local")
+	bare := filepath.Join(baseDir, "bare.git")
+	notRepo := filepath.Join(baseDir, "dir")
+	for _, dir := range []string{
+		filepath.Join(self, ".git"),
+		filepath.Join(local, ".git"),
+		filepath.Join(bare, "objects"),
+		notRepo,
+	} {
+		require.NoError(t, osutil.MkdirAll(dir))
+	}
+	require.NoError(t, osutil.WriteFile(filepath.Join(bare, "HEAD"), []byte("ref: refs/heads/master\n")))
+
+	git := newGitRepo(self, nil, nil)
+	for _, repo := range []string{
+		"https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+		"git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+		"relative/path",
+		"/",
+		"file:///",
+		"file:///.",
+		"file://" + baseDir + "/..",
+		notRepo,
+		"file://" + notRepo,
+		filepath.Join(baseDir, "missing"),
+		self,
+		"file://" + self + "/",
+	} {
+		git.addLocalRepo(repo)
+		assert.Empty(t, git.ReadOnlyDirs, "repo %q", repo)
+	}
+	for _, repo := range []string{
+		local,
+		"file://" + local + "/",
+		" " + bare + "\n",
+		bare,
+	} {
+		git.addLocalRepo(repo)
+	}
+	assert.Equal(t, []string{local, bare}, git.ReadOnlyDirs)
+}
+
+func TestPollReuseRepoOnURLAndBranchChange(t *testing.T) {
+	baseDir := osutil.SandboxTempDir(t)
+	remote1 := CreateTestRepo(t, baseDir, "remote1")
+	remote2 := CreateTestRepo(t, baseDir, "remote2")
+	local := newGitRepo(filepath.Join(baseDir, "local"), nil, nil)
+
+	com, err := local.Poll(remote1.Dir, "master")
+	require.NoError(t, err)
+	require.Equal(t, remote1.Commits["master"]["1"], com)
+
+	marker := filepath.Join(local.Dir, ".git", "syz-test-marker")
+	osutil.WriteSandboxFile(t, marker, []byte("keep"))
+
+	// Changing URL form (e.g. git:// -> https:// or path -> file://path) must update origin in place.
+	fileURL := "file://" + remote1.Dir
+	com, err = local.Poll(fileURL, "master")
+	require.NoError(t, err)
+	require.Equal(t, remote1.Commits["master"]["1"], com)
+	require.FileExists(t, marker)
+	origin, err := local.getURL("origin")
+	require.NoError(t, err)
+	assert.Equal(t, fileURL, strings.TrimSpace(origin))
+
+	// Switching to a different repository URL must not wipe existing objects.
+	com, err = local.Poll(remote2.Dir, "master")
+	require.NoError(t, err)
+	require.Equal(t, remote2.Commits["master"]["1"], com)
+	require.FileExists(t, marker)
+	exists, err := local.CommitExists(remote1.Commits["master"]["1"].Hash)
+	require.NoError(t, err)
+	assert.True(t, exists)
+
+	// Switching branches must fetch incrementally without wiping existing objects.
+	com, err = local.Poll(remote2.Dir, "branch1")
+	require.NoError(t, err)
+	require.Equal(t, remote2.Commits["branch1"]["1"], com)
+	require.FileExists(t, marker)
+	exists, err = local.CommitExists(remote2.Commits["master"]["1"].Hash)
+	require.NoError(t, err)
+	assert.True(t, exists)
+
+	// Missing origin remote on a valid repository must add origin instead of wiping.
+	_, err = local.Run("remote", "rm", "origin")
+	require.NoError(t, err)
+	com, err = local.Poll(remote2.Dir, "branch2")
+	require.NoError(t, err)
+	require.Equal(t, remote2.Commits["branch2"]["1"], com)
+	require.FileExists(t, marker)
+}
+
+func TestPollPreservesRepoOnNetworkError(t *testing.T) {
+	baseDir := osutil.SandboxTempDir(t)
+	remote := CreateTestRepo(t, baseDir, "remote")
+	local := newGitRepo(filepath.Join(baseDir, "local"), nil, nil)
+
+	want := remote.Commits["master"]["1"]
+	com, err := local.Poll(remote.Dir, "master")
+	require.NoError(t, err)
+	require.Equal(t, want, com)
+
+	marker := filepath.Join(local.Dir, ".git", "syz-test-marker")
+	osutil.WriteSandboxFile(t, marker, []byte("keep"))
+
+	// Bind and immediately close a localhost port so connection attempts fail.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	// HTTP server returning 503 (or blocked by bwrap proxy when sandboxed).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name   string
+		repo   string
+		branch string
+	}{
+		{
+			name:   "connection_refused",
+			repo:   fmt.Sprintf("http://127.0.0.1:%d/repo.git", port),
+			branch: "master",
+		},
+		{
+			name:   "http_503",
+			repo:   srv.URL + "/repo.git",
+			branch: "master",
+		},
+		{
+			name:   "missing_remote_branch",
+			repo:   remote.Dir,
+			branch: "no-such-branch",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := local.Poll(tc.repo, tc.branch)
+			require.Error(t, err)
+			require.FileExists(t, marker)
+			head, err := local.Commit(HEAD)
+			require.NoError(t, err)
+			assert.Equal(t, want, head)
+		})
+	}
+
+	// Subsequent poll against the healthy remote succeeds without wiping.
+	com, err = local.Poll(remote.Dir, "master")
+	require.NoError(t, err)
+	require.Equal(t, want, com)
+	require.FileExists(t, marker)
+}
+
+func TestPollForcePush(t *testing.T) {
+	baseDir := osutil.SandboxTempDir(t)
+	remote := CreateTestRepo(t, baseDir, "remote")
+	local := newGitRepo(filepath.Join(baseDir, "local"), nil, nil)
+
+	oldCom, err := local.Poll(remote.Dir, "master")
+	require.NoError(t, err)
+	require.Equal(t, remote.Commits["master"]["1"], oldCom)
+
+	marker := filepath.Join(local.Dir, ".git", "syz-test-marker")
+	osutil.WriteSandboxFile(t, marker, []byte("keep"))
+
+	// Force-rewrite master on remote to a divergent commit.
+	remote.Git("checkout", "master")
+	remote.Git("reset", "--hard", "HEAD~1")
+	remote.CommitFileChange("master", "force")
+	newWant := remote.Commits["master"]["force"]
+	require.NotEqual(t, oldCom.Hash, newWant.Hash)
+
+	com, err := local.Poll(remote.Dir, "master")
+	require.NoError(t, err)
+	require.Equal(t, newWant, com)
+	require.FileExists(t, marker)
+}
+
+func TestPollCorruptRepoRecovers(t *testing.T) {
+	baseDir := osutil.SandboxTempDir(t)
+	remote := CreateTestRepo(t, baseDir, "remote")
+
+	for _, tc := range []struct {
+		name    string
+		corrupt func(t *testing.T, local *gitRepo)
+		branch  string
+		want    *Commit
+	}{
+		{
+			name: "corrupt_HEAD",
+			corrupt: func(t *testing.T, local *gitRepo) {
+				osutil.WriteSandboxFile(t, filepath.Join(local.Dir, ".git", "HEAD"), []byte("corrupt\n"))
+			},
+			branch: "master",
+			want:   remote.Commits["master"]["1"],
+		},
+		{
+			name: "corrupt_index",
+			corrupt: func(t *testing.T, local *gitRepo) {
+				osutil.WriteSandboxFile(t, filepath.Join(local.Dir, ".git", "index"), []byte("corrupt"))
+			},
+			branch: "master",
+			want:   remote.Commits["master"]["1"],
+		},
+		{
+			name: "corrupt_config",
+			corrupt: func(t *testing.T, local *gitRepo) {
+				osutil.WriteSandboxFile(t, filepath.Join(local.Dir, ".git", "config"), []byte("[core\nbroken\n"))
+			},
+			branch: "master",
+			want:   remote.Commits["master"]["1"],
+		},
+		{
+			name: "corrupt_non_HEAD_object",
+			corrupt: func(t *testing.T, local *gitRepo) {
+				// Fetch branch1 so its commit object is present locally, then switch HEAD back to master.
+				_, err := local.Poll(remote.Dir, "branch1")
+				require.NoError(t, err)
+				_, err = local.Poll(remote.Dir, "master")
+				require.NoError(t, err)
+				require.FileExists(t, filepath.Join(local.Dir, ".git", "syz-test-marker"))
+				h := remote.Commits["branch1"]["1"].Hash
+				objPath := filepath.Join(local.Dir, ".git", "objects", h[:2], h[2:])
+				require.NoError(t, os.Remove(objPath))
+				osutil.WriteSandboxFile(t, objPath, []byte("corrupt"))
+			},
+			branch: "branch1",
+			want:   remote.Commits["branch1"]["1"],
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := newGitRepo(filepath.Join(baseDir, tc.name), nil, nil)
+			_, err := local.Poll(remote.Dir, "master")
+			require.NoError(t, err)
+
+			marker := filepath.Join(local.Dir, ".git", "syz-test-marker")
+			osutil.WriteSandboxFile(t, marker, []byte("wipe-me"))
+
+			tc.corrupt(t, local)
+
+			com, err := local.Poll(remote.Dir, tc.branch)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, com)
+			assert.NoFileExists(t, marker)
+		})
+	}
+}
+
+func TestIsLocalRepoError(t *testing.T) {
+	tests := []struct {
+		output string
+		want   bool
+	}{
+		// Network, proxy, HTTP, TLS, DNS, and remote errors must not trigger re-clone.
+		{output: "", want: false},
+		{output: "fatal: read error: Connection reset by peer", want: false},
+		{output: "fatal: unable to access 'https://git.kernel.org/': Failed to connect: Connection refused", want: false},
+		{output: "fatal: unable to access 'https://git.kernel.org/': Can't complete SOCKS5 connection (2)", want: false},
+		{output: "fatal: unable to access 'https://git.kernel.org/': SOCKS5: connection not allowed", want: false},
+		{output: "fatal: unable to access 'https://git.kernel.org/': Could not resolve host: git.kernel.org", want: false},
+		{output: "fatal: unable to access 'https://git.kernel.org/': The requested URL returned error: 429", want: false},
+		{output: "fatal: unable to access 'https://git.kernel.org/': The requested URL returned error: 503", want: false},
+		{output: "fatal: unable to access 'https://git.kernel.org/': Recv failure: Connection reset by peer", want: false},
+		{output: "fatal: unable to connect to git.kernel.org:\ngit.kernel.org: errno=Connection refused", want: false},
+		{output: "fatal: couldn't find remote ref refs/heads/missing", want: false},
+		{output: "fatal: 'https://example.com/repo' does not appear to be a git repository", want: false},
+		{output: "error: RPC failed; curl 56 GnuTLS recv error (-110)\nfatal: expected flush after ref listing", want: false},
+		{output: "fatal: early EOF\nfatal: index-pack failed", want: false},
+		{output: "remote: error: cannot lock ref 'refs/heads/master'", want: false},
+		{output: "remote: fatal: loose object deadbeef is corrupt", want: false},
+
+		// Local repository / ref corruption errors should trigger recovery.
+		{output: "fatal: not a git repository (or any of the parent directories): .git", want: true},
+		{output: "fatal: bad config line 1 in file .git/config", want: true},
+		{output: "fatal: bad object refs/remotes/origin/master", want: true},
+		{output: "fatal: loose object 17f695e2 (stored in .git/objects/17/f695e2) is corrupt", want: true},
+		{output: "fatal: packed object 17f695e2 (stored in .git/objects/pack/pack-1.pack) is corrupt", want: true},
+		{output: "error: file .git/objects/pack/pack-1.pack is far too short to be a packfile", want: true},
+		{output: "error: file .git/objects/pack/pack-1.pack is not a GIT packfile", want: true},
+		{output: "error: packfile .git/objects/pack/pack-1.pack does not match index", want: true},
+		{output: "error: cannot open index for .git/objects/pack/pack-1.pack", want: true},
+		{output: "error: non-monotonic index .git/objects/pack/pack-1.idx", want: true},
+		{output: "fatal: .git/index: index file smaller than expected", want: true},
+		{output: "error: object file .git/objects/17/f695e2 is empty", want: true},
+		{output: "error: cannot lock ref 'refs/remotes/origin/master': File exists", want: true},
+		{output: "error: some local refs could not be updated; try running\n 'git remote prune origin'", want: true},
+		{output: "fatal: Unable to create '/repo/.git/refs/remotes/origin/master.lock': File exists.", want: true},
+	}
+	for _, tc := range tests {
+		assert.Equal(t, tc.want, isLocalRepoError([]byte(tc.output)), "output: %q", tc.output)
 	}
 }

@@ -69,6 +69,7 @@ type Context struct {
 	Verbose      bool
 	Debug        bool
 	Tests        string // prefix to match test file names
+	Capabilities map[string]bool
 
 	executor *queue.DynamicOrderer
 	requests []*runRequest
@@ -247,6 +248,7 @@ nextSandbox:
 			"bigendian":              sysTarget.BigEndian,
 			"arch=" + rt.Target.Arch: true,
 		}
+		maps.Copy(properties, rt.Capabilities)
 		for _, threaded := range []bool{false, true} {
 			if threaded {
 				name += "/thr"
@@ -318,19 +320,20 @@ func parseProg(target *prog.Target, dir, filename string, requires map[string]bo
 		return nil, nil, nil, fmt.Errorf("failed to deserialize %v: %w", filename, err)
 	}
 	errnos := map[string]int32{
-		"":           0,
-		"EPERM":      1,
-		"ENOENT":     2,
-		"E2BIG":      7,
-		"ENOEXEC":    8,
-		"EBADF":      9,
-		"ENOMEM":     12,
-		"EACCES":     13,
-		"EFAULT":     14,
-		"EXDEV":      18,
-		"EINVAL":     22,
-		"ENOTTY":     25,
-		"EOPNOTSUPP": 95,
+		"":            0,
+		"EPERM":       1,
+		"ENOENT":      2,
+		"E2BIG":       7,
+		"ENOEXEC":     8,
+		"EBADF":       9,
+		"ENOMEM":      12,
+		"EACCES":      13,
+		"EFAULT":      14,
+		"EXDEV":       18,
+		"EINVAL":      22,
+		"ENOTTY":      25,
+		"EOPNOTSUPP":  95,
+		"EINPROGRESS": 115,
 
 		// Fuchsia specific errors.
 		"ZX_ERR_NO_RESOURCES":   3,
@@ -546,7 +549,7 @@ func checkCallStatus(req *runRequest, isC bool, run, call int, inf, want *flatrp
 		if ignoreFlags && flag != flatrpc.CallFlagFinished {
 			continue
 		}
-		if runtime.GOOS == targets.FreeBSD && flag == flatrpc.CallFlagBlocked {
+		if req.Prog.Target.OS == targets.FreeBSD && flag == flatrpc.CallFlagBlocked {
 			// Blocking detection is flaky on freebsd.
 			// TODO(dvyukov): try to increase the timeout in executor to make it non-flaky.
 			continue

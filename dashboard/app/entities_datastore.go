@@ -16,6 +16,7 @@ import (
 	"github.com/google/syzkaller/dashboard/dashapi"
 	"github.com/google/syzkaller/pkg/hash"
 	"github.com/google/syzkaller/pkg/subsystem"
+	"github.com/google/syzkaller/pkg/vcs"
 	db "google.golang.org/appengine/v2/datastore"
 )
 
@@ -85,6 +86,13 @@ type Build struct {
 	KernelConfig        int64     // reference to KernelConfig text entity
 	Assets              []Asset   // build-related assets
 	AssetsLastCheck     time.Time // the last time we checked the assets for deprecation
+	BuildEnv            BuildEnv
+}
+
+type BuildEnv struct {
+	VMType      string `datastore:",noindex"`
+	MachineType string `datastore:",noindex"`
+	QemuArgs    string `datastore:",noindex"`
 }
 
 // bugStructVersion is the current version of the Bug entity schema in Datastore.
@@ -149,6 +157,129 @@ type Bug struct {
 	AIJobCheck int64
 	// AIPendingWorkflows holds the list of AI workflow types that are pending for this bug.
 	AIPendingWorkflows []string
+	// AIRootCause holds the AI-generated root cause analysis of the bug (if any).
+	AIRootCause BugAIRootCause
+	// AIBisectCause holds the AI cause bisection result of the bug (if any).
+	// If present, it takes priority over syz-ci cause bisections on bug lists, on the bug page
+	// and in bug reports, even if the AI job did not identify any commit.
+	AIBisectCause BugAIBisect
+	// AIBisectFix is the same as AIBisectCause, but for fix bisection.
+	// If StillPresent is set, it also delays auto-obsoletion of the bug.
+	AIBisectFix BugAIBisect
+	// AIPatch is the state of the AI-generated patches for the bug (if any).
+	// It's a periodically updated copy of what is stored in the AI database (see handleAIPatchSync),
+	// so it may be slightly outdated.
+	AIPatch BugAIPatch
+}
+
+// BugAIPatch is the state of the AI-generated patches for a bug. If there are several patches,
+// it describes the one that matters the most (see aiPatchStatePriority).
+// The zero value means that there were no patching jobs for the bug.
+type BugAIPatch struct {
+	// The job that generated the version of the patch the state is about: the approved version,
+	// the rejected one, or the latest reported one for candidates. If there is no patch (yet),
+	// the patching job.
+	JobID string       `datastore:",noindex"`
+	State AIPatchState `datastore:",noindex"`
+	// When the first version of the patch was reported for review (zero if not reported yet).
+	Posted time.Time `datastore:",noindex"`
+	// The time of the last comment on the patch, not counting our own emails.
+	LastComment time.Time `datastore:",noindex"`
+	// A reviewer asked (#syz hold) not to report the bug further, and nobody has canceled it
+	// (#syz unhold) yet. It covers all patches of the bug, whatever their state is.
+	// It is up to the namespace config to respect it, e.g. in reporting filters.
+	Held bool `datastore:",noindex"`
+	// Link to the latest report of the JobID's version of the patch (empty if it was not reported).
+	Link string `datastore:",noindex"`
+}
+
+type AIPatchState string
+
+const (
+	// The patching job has not finished yet.
+	AIPatchPending AIPatchState = "pending"
+	// The patching job has failed.
+	AIPatchFailed AIPatchState = "failed"
+	// There is a patch, no version of it has been approved, and the newest one has not been rejected.
+	AIPatchCandidate AIPatchState = "candidate"
+	// A version of the patch has been approved, i.e. sent to the public mailing lists.
+	AIPatchApproved AIPatchState = "approved"
+	// The newest version of the patch has been rejected, and no version has been approved.
+	AIPatchRejected AIPatchState = "rejected"
+)
+
+func (patch BugAIPatch) equal(other BugAIPatch) bool {
+	return patch.JobID == other.JobID && patch.State == other.State && patch.Link == other.Link &&
+		patch.Posted.Equal(other.Posted) && patch.LastComment.Equal(other.LastComment) &&
+		patch.Held == other.Held
+}
+
+// BugAIBisect holds the result of an AI cause or fix bisection job of a bug.
+// A present result (see present) is one of the following:
+//   - the job identified one commit, or several candidate commits (Commits),
+//   - fix bisection verified that the bug is still present (StillPresent),
+//   - the job did not determine anything (neither of the above).
+type BugAIBisect struct {
+	// JobID is the AI job that produced the result, empty if there is no result.
+	JobID string `datastore:",noindex"`
+	// Finished is when the AI job finished.
+	Finished time.Time `datastore:",noindex"`
+	// KernelRepo is the repository Commits belong to.
+	KernelRepo string `datastore:",noindex"`
+	// CrashID is the crash of the bug the AI job ran on, 0 if it is not known
+	// (the job was created before crashes were recorded in the job arguments).
+	CrashID int64 `datastore:",noindex"`
+	// Commits are the candidate commits ordered by relevance, the primary one first.
+	Commits []Commit `datastore:",noindex"`
+	// StillPresent is set if fix bisection determined that the bug is not fixed yet.
+	StillPresent bool `datastore:",noindex"`
+}
+
+// present says if the bug has an AI bisection result at all.
+func (res *BugAIBisect) present() bool {
+	return res.JobID != ""
+}
+
+// determined says if the AI job came to some conclusion (as opposed to not determining anything).
+func (res *BugAIBisect) determined() bool {
+	return len(res.Commits) != 0 || res.StillPresent
+}
+
+// fixCommits returns the fixing commit titles from this bisection result.
+func (res *BugAIBisect) fixCommits() []string {
+	var commits []string
+	for _, com := range res.Commits {
+		commits = append(commits, com.Title)
+	}
+	return commits
+}
+
+// status returns the bisection status to show for the bug:
+// the status of the AI result if it is present, otherwise the syz-ci bisection status.
+func (res *BugAIBisect) status(syzCI BisectStatus) BisectStatus {
+	switch {
+	case !res.present():
+		return syzCI
+	case len(res.Commits) != 0:
+		return BisectYes
+	case res.StillPresent:
+		// As with syz-ci fix bisections, there is nothing to show if the bug is not fixed yet.
+		return BisectNot
+	default:
+		return BisectInconclusive
+	}
+}
+
+// BugAIRootCause holds the AI-generated root cause analysis of a bug.
+type BugAIRootCause struct {
+	Summary string `datastore:",noindex"`
+	// Files lists kernel source file paths where the underlying defect resides.
+	Files []string `datastore:",noindex"`
+	// The analysis refers to source files/lines of this kernel revision.
+	KernelRepo   string `datastore:",noindex"`
+	KernelCommit string `datastore:",noindex"`
+	// Text is a reference to the textAIRootCause entity with the full analysis.
+	Text int64 `datastore:",noindex"`
 }
 
 type BugTreeTestInfo struct {
@@ -206,6 +337,10 @@ type BugReproAttempt struct {
 func (bug *Bug) SetAutoSubsystems(ctx context.Context, list []*subsystem.Subsystem, now time.Time, rev int) {
 	bug.SubsystemsRev = rev
 	bug.SubsystemsTime = now
+	if len(list) == 0 {
+		bug.UnsetLabels(SubsystemLabel)
+		return
+	}
 	var objects []BugLabel
 	for _, item := range list {
 		objects = append(objects, BugLabel{Label: SubsystemLabel, Value: item.Name})
@@ -691,6 +826,7 @@ const (
 	textReproLog     = "ReproLog"
 	textFsckLog      = "FsckLog"
 	textJobComment   = "JobComment"
+	textAIRootCause  = "AIRootCause"
 )
 
 const (
@@ -723,7 +859,7 @@ const (
 	BisectNot BisectStatus = iota
 	BisectPending
 	BisectError
-	BisectYes          // have 1 commit
+	BisectYes          // have 1 commit (or >=1 for AI)
 	BisectUnreliable   // have 1 commit, but suspect it's wrong
 	BisectInconclusive // multiple commits due to skips
 	BisectHorizont     // happens on the oldest commit we can test (or HEAD for fix bisection)
@@ -987,8 +1123,12 @@ func looksLikeReportingHash(id string) bool {
 func (bug *Bug) updateCommits(commits []string, now time.Time) {
 	bug.Commits = commits
 	bug.CommitInfo = nil
-	bug.NeedCommitInfo = true
-	bug.FixTime = now
+	bug.NeedCommitInfo = len(commits) > 0
+	if len(commits) > 0 {
+		bug.FixTime = now
+	} else {
+		bug.FixTime = time.Time{}
+	}
 	bug.PatchedOn = nil
 }
 
@@ -1088,7 +1228,7 @@ func kernelRepoInfo(ctx context.Context, build *Build) KernelRepo {
 func kernelRepoInfoRaw(ctx context.Context, ns, url, branch string) KernelRepo {
 	var info KernelRepo
 	for _, repo := range getNsConfig(ctx, ns).Repos {
-		if repo.URL == url && repo.Branch == branch {
+		if vcs.SameRepo(repo.URL, url) && repo.Branch == branch {
 			info = repo
 			break
 		}

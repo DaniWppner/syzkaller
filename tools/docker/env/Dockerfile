@@ -67,7 +67,8 @@ LABEL homepage="https://github.com/google/syzkaller"
 RUN apt-get update --allow-releaseinfo-change && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
     python3 python-is-python3 python3-legacy-cgi \
-    make nano unzip curl ca-certificates binutils flex bison bc lz4 libelf-dev libssl-dev \
+    make nano unzip curl ca-certificates binutils flex bison bc lz4 dwarves libelf-dev libssl-dev \
+    bubblewrap socat \
     # Explicitly install git runtime dependencies since we build it from source.
     libcurl3t64-gnutls libexpat1 libpcre2-8-0 zlib1g perl liberror-perl
 
@@ -164,6 +165,10 @@ RUN gcloud components install --quiet app-engine-python app-engine-go app-engine
 # We recursive-chmod only platform/google_appengine to avoid traversing the entire SDK,
 # which has millions of files and would otherwise stall the build.
 RUN chmod 0777 /usr/local/google-cloud-sdk && chmod -R 0777 /usr/local/google-cloud-sdk/platform/google_appengine
+
+# Unprivileged user for osutil.Sandbox, used by sandbox tests.
+# The uid and gid must match the user namespace mapping in tools/syz-env.
+RUN groupadd -g 2000 syzkaller && useradd --create-home -u 2000 -g 2000 syzkaller
 
 # The default Docker prompt is too ugly and takes the whole line:
 # I have no name!@0f3331d2fb54:~/gopath/src/github.com/google/syzkaller$

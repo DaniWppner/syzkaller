@@ -5,7 +5,9 @@
 package linux
 
 import (
-	"path/filepath"
+	"bytes"
+	"path"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -46,6 +48,9 @@ func InitTarget(target *prog.Target) {
 		NETLINK_GENERIC:             target.GetConst("NETLINK_GENERIC"),
 		TIOCSSERIAL:                 target.GetConst("TIOCSSERIAL"),
 		TIOCGSERIAL:                 target.GetConst("TIOCGSERIAL"),
+		EXT4_IOC_SET_TUNE_SB_PARAM:  target.GetConst("EXT4_IOC_SET_TUNE_SB_PARAM"),
+		EXT4_IOC_GET_TUNE_SB_PARAM:  target.GetConst("EXT4_IOC_GET_TUNE_SB_PARAM"),
+		O_CREAT:                     target.GetConst("O_CREAT"),
 		// These are not present on all arches.
 		ARCH_SET_FS: target.ConstMap["ARCH_SET_FS"],
 		ARCH_SET_GS: target.ConstMap["ARCH_SET_GS"],
@@ -53,13 +58,13 @@ func InitTarget(target *prog.Target) {
 
 	target.MakeDataMmap = targets.MakePosixMmap(target, true, true)
 	target.Neutralize = arch.neutralize
+	target.AllowFilePath = AllowFilePath
 	target.SpecialTypes = map[string]func(g *prog.Gen, typ prog.Type, dir prog.Dir, old prog.Arg) (
 		prog.Arg, []*prog.Call){
 		"timespec":                      arch.generateTimespec,
 		"timeval":                       arch.generateTimespec,
 		"sockaddr_alg":                  arch.generateSockaddrAlg,
 		"alg_name":                      arch.generateAlgName,
-		"alg_aead_name":                 arch.generateAlgAeadName,
 		"alg_hash_name":                 arch.generateAlgHashName,
 		"alg_skcipher_name":             arch.generateAlgSkcipherhName,
 		"ipt_replace":                   arch.generateIptables,
@@ -151,6 +156,9 @@ type arch struct {
 	NETLINK_GENERIC             uint64
 	TIOCSSERIAL                 uint64
 	TIOCGSERIAL                 uint64
+	EXT4_IOC_SET_TUNE_SB_PARAM  uint64
+	EXT4_IOC_GET_TUNE_SB_PARAM  uint64
+	O_CREAT                     uint64
 }
 
 func (arch *arch) neutralize(c *prog.Call, fixStructure bool) error {
@@ -225,72 +233,180 @@ func (arch *arch) neutralize(c *prog.Call, fixStructure bool) error {
 	case "sched_setattr":
 		// Enabling a SCHED_FIFO or a SCHED_RR policy may lead to false positive stall-related crashes.
 		neutralizeSchedAttr(c.Args[1])
-	case "open", "openat", "openat2", "creat",
-		"symlink", "symlinkat", "link", "linkat":
-		// Manually binding/unbinding drivers via sysfs, forcing driver_override,
-		// or adding dynamic driver IDs via new_id attaches drivers to incompatible
-		// devices or unbinds core platform hardware, triggering nonsensical crashes
-		// that maintainers reject as invalid root operations.
-		// See the discussions at:
-		// https://lore.kernel.org/all/6a88012e.dbb3a75c.13dd47.0007.GAE@google.com/T/
-		// https://lore.kernel.org/all/6a88066b.ae6ddae5.3da009.002d.GAE@google.com/T/
-		arch.neutralizePaths(c)
 	}
-
-	switch c.Meta.Name {
-	case "setsockopt$EBT_SO_SET_ENTRIES":
-		arch.neutralizeEbtables(c)
-	}
+	arch.neutralizePaths(c)
+	arch.neutralizeVariant(c)
 	return nil
 }
 
+// neutralizePaths rewrites forbidden file paths (see isForbiddenPath) in path-accepting syscalls.
 func (arch *arch) neutralizePaths(c *prog.Call) {
-	prog.ForeachArg(c, func(arg prog.Arg, _ *prog.ArgCtx) {
-		dataArg, ok := arg.(*prog.DataArg)
+	switch c.Meta.CallName {
+	case "open", "creat", "chdir", "chroot":
+		arch.neutralizePathArg(c.Args[0])
+	case "openat", "openat2", "open_tree", "open_tree_attr", "name_to_handle_at":
+		arch.neutralizePathArg(c.Args[1])
+	case "symlink", "link", "mount":
+		arch.neutralizePathArg(c.Args[0])
+		arch.neutralizePathArg(c.Args[1])
+	case "symlinkat":
+		arch.neutralizePathArg(c.Args[0])
+		arch.neutralizePathArg(c.Args[2])
+	case "linkat", "move_mount":
+		arch.neutralizePathArg(c.Args[1])
+		arch.neutralizePathArg(c.Args[3])
+	}
+}
+
+// neutralizeVariant handles specific syscall variants (by full name, e.g. "ioctl$DM_DEV_SUSPEND").
+func (arch *arch) neutralizeVariant(c *prog.Call) {
+	switch c.Meta.Name {
+	case "setsockopt$EBT_SO_SET_ENTRIES":
+		arch.neutralizeEbtables(c)
+	case "ioctl$DM_DEV_SUSPEND":
+		neutralizeDmSuspend(c.Args[2])
+	case "openat$dm_dev":
+		// The node may not exist yet (it is created by mknodat$dm), so O_CREAT would create
+		// a regular file in its place.
+		arch.clearOpenCreat(c.Args[2])
+	case "openat$md", "openat$md_node":
+		// /dev/mdN does not exist until the array is allocated (./mdN until mknodat$md),
+		// and a regular file created by O_CREAT in /dev would persist and break the array.
+		arch.clearOpenCreat(c.Args[2])
+	case "ioctl$ADD_NEW_DISK":
+		neutralizeMdAddNewDisk(c)
+	}
+}
+
+func (arch *arch) clearOpenCreat(a prog.Arg) {
+	if flags, ok := a.(*prog.ConstArg); ok {
+		flags.Val &^= arch.O_CREAT
+	}
+}
+
+func (arch *arch) neutralizePathArg(arg prog.Arg) {
+	prog.ForeachSubArg(arg, func(sub prog.Arg, ctx *prog.ArgCtx) {
+		dataArg, ok := sub.(*prog.DataArg)
 		if !ok || dataArg.Dir() == prog.DirOut {
 			return
 		}
-		bufType, _ := dataArg.Type().(*prog.BufferType)
+		bufType := dataArg.Type().(*prog.BufferType)
 		// If the argument has a fixed set of allowed values, rewriting to ./file0
 		// would break serialization and deserialization validation.
-		if bufType != nil && len(bufType.Values) > 0 {
+		if len(bufType.Values) > 0 {
 			return
 		}
-		data := dataArg.Data()
-		if len(data) == 0 {
+		raw := dataArg.Data()
+		cstr, _, _ := bytes.Cut(raw, []byte{0})
+		if len(cstr) == 0 || !isForbiddenPath(string(cstr)) && !isPCIDevDirRef(string(cstr)) {
 			return
 		}
-		str := strings.TrimRight(string(data), "\x00")
-		clean := filepath.Clean(str)
-		if isForbiddenBindingPath(clean) {
-			var safe []byte
-			if bufType != nil && !bufType.Varlen() {
-				safe = make([]byte, bufType.Size())
-				copy(safe, "./file0")
-			} else if bufType != nil && bufType.NoZ {
-				safe = []byte("./file0")
-			} else {
-				safe = []byte("./file0\x00")
+		// Never grow the buffer: fixed-size buffers must keep their size, and a longer
+		// string may not fit into the data region anymore.
+		safe := []byte("./file0\x00")
+		if !bufType.Varlen() || len(raw) < len(safe) {
+			safe = make([]byte, len(raw))
+			copy(safe, "./file0")
+			if len(cstr) < len(raw) {
+				// The original string was NUL-terminated, keep it that way.
+				safe[len(safe)-1] = 0
 			}
-			dataArg.SetData(safe)
 		}
+		dataArg.SetData(safe)
 	})
 }
 
-// isForbiddenBindingPath checks whether a path targets sysfs driver binding/unbinding controls
-// (e.g. /sys/bus/.../bind, /sys/devices/.../driver_override, /sys/bus/.../drivers_probe,
-// /sys/bus/.../new_id).
-func isForbiddenBindingPath(clean string) bool {
-	if !strings.Contains(clean, "/bus/") &&
-		!strings.Contains(clean, "/devices/") &&
-		!strings.Contains(clean, "/device/") {
+// AllowFilePath reports whether a discovered Linux target path (e.g. from runtime globs
+// or interface probing) is safe to expose to fuzzing.
+func AllowFilePath(file string) bool {
+	file, _, _ = strings.Cut(file, "\x00")
+	if file == "" {
 		return false
 	}
-	return strings.HasSuffix(clean, "/bind") ||
-		strings.HasSuffix(clean, "/unbind") ||
-		strings.HasSuffix(clean, "/driver_override") ||
-		strings.HasSuffix(clean, "/drivers_probe") ||
-		strings.HasSuffix(clean, "/new_id")
+	return !isForbiddenPath(file)
+}
+
+var (
+	// Sysfs PCI device directories: "%04x:%02x:%02x.%d" (the domain may be 32-bit).
+	pciBDFRe = regexp.MustCompile(`^[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$`)
+	// Procfs PCI config space files: "%02x.%x" (see drivers/pci/proc.c).
+	pciDevFnRe = regexp.MustCompile(`^[01][0-9a-f]\.[0-7]$`)
+	// Procfs PCI bus directories: "%02x" or "%04x:%02x". The pattern does not match
+	// sysfs /sys/bus/pci/{devices,drivers,slots,rescan} or the read-only /proc/bus/pci/devices.
+	procBusPCIDirRe = regexp.MustCompile(`/bus/pci/([0-9a-f]{4,8}:)?[0-9a-f]{2}(/|$)`)
+)
+
+// isForbiddenPath reports whether the path refers to a sysfs/procfs endpoint that must not
+// be fuzzed. Only the trailing path components are checked, so that accesses split across
+// openat$dir + openat are caught as well. The matching is textual and is not a security
+// boundary: programs deliberately laid out to defeat it (a path split across buffers or left
+// in memory by another call, io_uring) are not caught.
+func isForbiddenPath(raw string) bool {
+	clean := path.Clean(raw)
+	base := path.Base(clean)
+	switch base {
+	case "bind", "unbind", "driver_override", "drivers_probe", "new_id", "remove_id":
+		// Manually binding/unbinding drivers, forcing driver_override, or adding dynamic
+		// driver IDs attaches drivers to incompatible devices or unbinds core platform
+		// hardware, triggering nonsensical crashes that maintainers reject.
+		// See the discussions at:
+		// https://lore.kernel.org/all/6a88012e.dbb3a75c.13dd47.0007.GAE@google.com/T/
+		// https://lore.kernel.org/all/6a88066b.ae6ddae5.3da009.002d.GAE@google.com/T/
+		return true
+	case "rom", "legacy_io", "legacy_io_sparse", "legacy_mem", "legacy_mem_sparse", "reset_subordinate":
+		// Raw PCI ROM/legacy I/O and memory windows. Writing or mmapping them reprograms
+		// live virtual devices and, without an IOMMU, causes silent DMA corruption.
+		// Also the secondary bus reset, an attribute name that only PCI bridges have.
+		return true
+	case "config", "reset", "remove":
+		// PCI config space and device reset/removal controls (e.g. removing the root
+		// disk controller). These names are also used by many non-PCI interfaces
+		// (/proc/net/vlan/config, zram's reset, USB device remove), so only block them
+		// inside a PCI device directory.
+		return isPCIDevAttr(raw, clean)
+	case "power":
+		// PCI hotplug slots (/sys/bus/pci/slots/N/power): writing 0 unplugs the device.
+		return path.Base(path.Dir(path.Dir(clean))) == "slots"
+	}
+	// Raw PCI BARs: resourceN, resourceN_wc, resourceN_resize.
+	if isPCIResourceAttr(base) {
+		return true
+	}
+	// Procfs PCI config space: /proc/bus/pci/NN/DD.F (and its bus directories).
+	// The path is anchored to catch relative paths like ../bus/pci/00/00.0.
+	return pciDevFnRe.MatchString(base) || procBusPCIDirRe.MatchString(path.Join("/", clean))
+}
+
+// isPCIDevAttr reports whether the path may refer to an attribute of a PCI device directory:
+// the parent is such a directory or a "device" symlink of a class device. The parent is also
+// treated as unknown when the path starts at the root ("/config") or contains "..": the kernel
+// resolves ".." after symlinks, so e.g. /sys/bus/virtio/devices/virtio0/../config is the PCI
+// device's config. Names relative to the cwd or a directory fd ("./config") are not matched:
+// programs use them for other things (e.g. a configfs mount), and isPCIDevDirRef keeps PCI
+// device directories out of their reach.
+func isPCIDevAttr(raw, clean string) bool {
+	parent := path.Base(path.Dir(clean))
+	return parent == "/" || parent == "device" || pciBDFRe.MatchString(parent) ||
+		slices.Contains(strings.Split(raw, "/"), "..")
+}
+
+// isPCIDevDirRef reports whether a path passed to a syscall may itself refer to a PCI device
+// directory, which programs must not obtain as the cwd, a directory fd, a bind mount or
+// a symlink target. The last component is not taken from path.Clean() as it folds
+// "virtio0/..", while the kernel follows the virtio0 symlink first.
+func isPCIDevDirRef(raw string) bool {
+	last := ""
+	for elem := range strings.SplitSeq(raw, "/") {
+		if elem != "" && elem != "." {
+			last = elem
+		}
+	}
+	return last == ".." || pciBDFRe.MatchString(last)
+}
+
+func isPCIResourceAttr(base string) bool {
+	rest, ok := strings.CutPrefix(base, "resource")
+	return ok && rest != "" && rest[0] >= '0' && rest[0] <= '9'
 }
 
 func neutralizeSchedAttr(a prog.Arg) {
@@ -339,6 +455,39 @@ func neutralizeSchedAttr(a prog.Arg) {
 	}
 }
 
+// neutralizeDmSuspend clears DM_SUSPEND_FLAG in ioctl$DM_DEV_SUSPEND: leaving a DM device
+// suspended queues all I/O and makes close() hang in sync_blockdev().
+func neutralizeDmSuspend(a prog.Arg) {
+	const (
+		dmIoctlFlagsField = 7      // index of the flags field in dm_ioctl_t (struct dm_ioctl)
+		dmSuspendFlag     = 1 << 1 // DM_SUSPEND_FLAG in include/uapi/linux/dm-ioctl.h
+	)
+	ptr, ok := a.(*prog.PointerArg)
+	if !ok || ptr.Res == nil {
+		return
+	}
+	group, ok := ptr.Res.(*prog.GroupArg)
+	if !ok || len(group.Inner) <= dmIoctlFlagsField {
+		return
+	}
+	if flags, ok := group.Inner[dmIoctlFlagsField].(*prog.ConstArg); ok {
+		flags.Val &^= dmSuspendFlag
+	}
+}
+
+// neutralizeMdAddNewDisk resets all const fields of ioctl$ADD_NEW_DISK to their declared values.
+// Hints may mutate const fields wider than 8 bits; this notably keeps md_member_dev.major
+// at RAMDISK_MAJOR, so that the root disk is never added to an md array.
+func neutralizeMdAddNewDisk(c *prog.Call) {
+	prog.ForeachArg(c, func(arg prog.Arg, _ *prog.ArgCtx) {
+		if constArg, ok := arg.(*prog.ConstArg); ok {
+			if typ, ok := constArg.Type().(*prog.ConstType); ok {
+				constArg.Val = typ.Val
+			}
+		}
+	})
+}
+
 func enforceIntArg(a prog.Arg) {
 	arg, ok := a.(*prog.ConstArg)
 	if !ok {
@@ -379,7 +528,49 @@ func (arch *arch) neutralizeIoctl(c *prog.Call) {
 		// and would be nice to test, if/when we can neutralize based on sandbox value
 		// we could prohibit it only under sandbox=none.
 		cmd.Val = arch.TIOCGSERIAL
+	case arch.EXT4_IOC_SET_TUNE_SB_PARAM:
+		arch.neutralizeExt4TuneSb(c)
 	}
+}
+
+// neutralizeExt4TuneSb prevents EXT4_IOC_SET_TUNE_SB_PARAM from setting s_errors to
+// EXT4_ERRORS_PANIC, which triggers false-positive kernel panics if the loop image is
+// later mounted without errors=continue (e.g. via fsopen/fsmount).
+func (arch *arch) neutralizeExt4TuneSb(c *prog.Call) {
+	if !neutralizeExt4TuneSbArg(c) {
+		c.Args[1].(*prog.ConstArg).Val = arch.EXT4_IOC_GET_TUNE_SB_PARAM
+	}
+}
+
+func neutralizeExt4TuneSbArg(c *prog.Call) bool {
+	const (
+		errorsBehaviorField = 2 // index of errors_behavior in ext4_tune_sb_params
+		ext4ErrorsContinue  = 1 // EXT4_ERRORS_CONTINUE in fs/ext4/ext4.h
+		ext4ErrorsPanic     = 3 // EXT4_ERRORS_PANIC in fs/ext4/ext4.h
+	)
+	if len(c.Args) < 3 {
+		return false
+	}
+	ptr, ok := c.Args[2].(*prog.PointerArg)
+	if !ok {
+		return false
+	}
+	if ptr.Res == nil && c.Meta.Name == "ioctl$EXT4_IOC_SET_TUNE_SB_PARAM" {
+		ptr.Address = 0
+		return true
+	}
+	group, ok := ptr.Res.(*prog.GroupArg)
+	if !ok || group.Type().Name() != "ext4_tune_sb_params" || len(group.Inner) <= errorsBehaviorField {
+		return false
+	}
+	behavior, ok := group.Inner[errorsBehaviorField].(*prog.ConstArg)
+	if !ok {
+		return false
+	}
+	if uint16(behavior.Val) == ext4ErrorsPanic {
+		behavior.Val = ext4ErrorsContinue
+	}
+	return true
 }
 
 func (arch *arch) generateTimespec(g *prog.Gen, typ0 prog.Type, dir prog.Dir, old prog.Arg) (

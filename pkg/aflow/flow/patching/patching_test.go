@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/google/syzkaller/pkg/aflow"
+	"github.com/google/syzkaller/pkg/vcs"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -117,10 +119,85 @@ func TestSetTestFailure(t *testing.T) {
 
 func TestPatchGenerationLoopVariants(t *testing.T) {
 	// Verify loop without reviewer targets TestError.
-	loopNoReview := patchGenerationLoop(nil, "instruction", "prompt", "")
+	loopNoReview := patchGenerationLoop(patchGenerationConfig{
+		GeneratorModel: aflow.DeepReasoningModel,
+		Instruction:    "instruction",
+		Prompt:         "prompt",
+	})
 	require.NotNil(t, loopNoReview)
 
 	// Verify loop with reviewer targets NeedsIteration.
-	loopWithReview := patchGenerationLoop(nil, "instruction", "prompt", reviewerPrompt)
+	loopWithReview := patchGenerationLoop(patchGenerationConfig{
+		GeneratorModel: aflow.CoreModel,
+		Instruction:    "instruction",
+		Prompt:         "prompt",
+		ReviewerPrompt: reviewerPrompt,
+	})
 	require.NotNil(t, loopWithReview)
+}
+
+func TestValidateFixesHashes(t *testing.T) {
+	baseDir := t.TempDir()
+	repo := vcs.MakeTestRepo(t, baseDir)
+	repo.Git("checkout", "-b", "branch-a")
+	commitA := repo.CommitChange("commit A")
+	repo.Git("checkout", "-b", "branch-b")
+	commitB := repo.CommitChange("commit B")
+	repo.Git("checkout", "branch-a")
+
+	state := fixesFinderState{
+		KernelSrc:    baseDir,
+		KernelCommit: commitA.Hash,
+	}
+
+	got, err := validateFixesHashes(nil, state, fixesFinderArgs{FixesHash: ""})
+	require.NoError(t, err)
+	require.Equal(t, "", got.FixesHash)
+
+	got, err = validateFixesHashes(nil, state, fixesFinderArgs{FixesHash: commitA.Hash[:12]})
+	require.NoError(t, err)
+	require.Equal(t, commitA.Hash, got.FixesHash)
+
+	_, err = validateFixesHashes(nil, state, fixesFinderArgs{FixesHash: "0000000000000000000000000000000000000000"})
+	require.ErrorContains(t, err, "not found in the repository")
+
+	_, err = validateFixesHashes(nil, state, fixesFinderArgs{FixesHash: commitB.Hash})
+	require.ErrorContains(t, err, "is not reachable from the current commit")
+
+	// A bad KernelCommit is not an LLM mistake and must not be reported as BadCallError.
+	badState := fixesFinderState{
+		KernelSrc:    baseDir,
+		KernelCommit: "invalid-kernel-commit",
+	}
+	_, err = validateFixesHashes(nil, badState, fixesFinderArgs{FixesHash: commitA.Hash})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "is not reachable from the current commit")
+}
+
+func TestValidatePatchDescription(t *testing.T) {
+	got, err := validatePatchDescription("net: fix bug\n\n\tindented line\n")
+	require.NoError(t, err)
+	assert.Equal(t, "net: fix bug\n\n\tindented line\n", got)
+
+	_, err = validatePatchDescription("net: fix — bug\r\n\nIt’s a\u00a0path — crash\x07!")
+	require.Error(t, err)
+	require.IsType(t, aflow.BadCallError(""), err)
+	assert.Equal(t,
+		`PatchDescription must contain only printable ASCII characters (plus tabs and newlines); `+
+			`found: '—' (U+2014), '\r' (U+000D), '’' (U+2019), '\u00a0' (U+00A0), '\a' (U+0007). `+
+			`Replace all non-ASCII or control characters with plain ASCII equivalents.`,
+		err.Error())
+
+	_, err = validatePatchDescription("net: fix bug in `foo()`\n\nCall `bar()` instead.")
+	require.Error(t, err)
+	require.IsType(t, aflow.BadCallError(""), err)
+	assert.Equal(t,
+		"PatchDescription must not contain backticks (`); use plain text without Markdown formatting.",
+		err.Error())
+
+	_, err = validatePatchDescription("net: fix — bug in `foo()`")
+	require.Error(t, err)
+	require.IsType(t, aflow.BadCallError(""), err)
+	assert.Contains(t, err.Error(), "printable ASCII")
+	assert.Contains(t, err.Error(), "backticks")
 }

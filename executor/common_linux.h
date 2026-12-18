@@ -144,7 +144,8 @@ static void netlink_init(struct nlmsg* nlmsg, int typ, int flags,
 	struct nlmsghdr* hdr = (struct nlmsghdr*)nlmsg->buf;
 	hdr->nlmsg_type = typ;
 	hdr->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | flags;
-	memcpy(hdr + 1, data, size);
+	if (size > 0)
+		memcpy(hdr + 1, data, size);
 	nlmsg->pos = (char*)(hdr + 1) + NLMSG_ALIGN(size);
 }
 
@@ -431,8 +432,7 @@ static void netlink_add_xfrm(struct nlmsg* nlmsg, int sock, const char* name)
 	netlink_add_device_impl(nlmsg, "xfrm", name, true);
 	netlink_nest(nlmsg, IFLA_INFO_DATA);
 	int if_id = 1;
-	// This is IFLA_XFRM_IF_ID attr which is not present in older kernel headers.
-	netlink_attr(nlmsg, 2, &if_id, sizeof(if_id));
+	netlink_attr(nlmsg, IFLA_XFRM_IF_ID, &if_id, sizeof(if_id));
 	netlink_done(nlmsg);
 	netlink_done(nlmsg);
 	int err = netlink_send(nlmsg, sock);
@@ -518,11 +518,6 @@ static void netlink_add_geneve(struct nlmsg* nlmsg, int sock, const char* name, 
 		debug("netlink: add %s type geneve vni %u: %s\n", name, vni, strerror(errno));
 	}
 }
-
-#define IFLA_IPVLAN_FLAGS 2
-#define IPVLAN_MODE_L3S 2
-#undef IPVLAN_F_VEPA
-#define IPVLAN_F_VEPA 2
 
 static void netlink_add_ipvlan(struct nlmsg* nlmsg, int sock, const char* name, const char* link, uint16 mode, uint16 flags)
 {
@@ -650,21 +645,13 @@ static struct nlmsg nlmsg;
 static int tunfd = -1;
 
 #define TUN_IFACE "syz_tun"
-#define LOCAL_MAC 0xaaaaaaaaaaaa
-#define REMOTE_MAC 0xaaaaaaaaaabb
 #define LOCAL_IPV4 "172.20.20.170"
 #define REMOTE_IPV4 "172.20.20.187"
 #define LOCAL_IPV6 "fe80::aa"
 #define REMOTE_IPV6 "fe80::bb"
 
-#ifndef IFF_NAPI
-#define IFF_NAPI 0x0010
-#endif
 #if ENABLE_NAPI_FRAGS
 static int tun_frags_enabled;
-#ifndef IFF_NAPI_FRAGS
-#define IFF_NAPI_FRAGS 0x0020
-#endif
 #endif
 
 // Sometimes, executors like to delete or replace /dev/net/tun and this causes
@@ -758,17 +745,17 @@ static void initialize_tun(void)
 	if (sock == -1)
 		fail("socket(AF_NETLINK) failed");
 
+	const uint8 local_mac[ETH_ALEN] = {0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa};
+	const uint8 remote_mac[ETH_ALEN] = {0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xbb};
 	netlink_add_addr4(&nlmsg, sock, TUN_IFACE, LOCAL_IPV4);
 	netlink_add_addr6(&nlmsg, sock, TUN_IFACE, LOCAL_IPV6);
-	uint64 macaddr = REMOTE_MAC;
+	netlink_device_change(&nlmsg, sock, TUN_IFACE, true, 0, local_mac, ETH_ALEN, NULL);
 	struct in_addr in_addr;
 	inet_pton(AF_INET, REMOTE_IPV4, &in_addr);
-	netlink_add_neigh(&nlmsg, sock, TUN_IFACE, &in_addr, sizeof(in_addr), &macaddr, ETH_ALEN);
+	netlink_add_neigh(&nlmsg, sock, TUN_IFACE, &in_addr, sizeof(in_addr), remote_mac, ETH_ALEN);
 	struct in6_addr in6_addr;
 	inet_pton(AF_INET6, REMOTE_IPV6, &in6_addr);
-	netlink_add_neigh(&nlmsg, sock, TUN_IFACE, &in6_addr, sizeof(in6_addr), &macaddr, ETH_ALEN);
-	macaddr = LOCAL_MAC;
-	netlink_device_change(&nlmsg, sock, TUN_IFACE, true, 0, &macaddr, ETH_ALEN, NULL);
+	netlink_add_neigh(&nlmsg, sock, TUN_IFACE, &in6_addr, sizeof(in6_addr), remote_mac, ETH_ALEN);
 	close(sock);
 }
 #endif
@@ -779,21 +766,9 @@ const int kInitNetNsFd = 201; // see kMaxFd
 
 #if SYZ_EXECUTOR || SYZ_DEVLINK_PCI || SYZ_NET_DEVICES
 
+#include <linux/devlink.h>
 #include <linux/genetlink.h>
 #include <stdbool.h>
-
-#define DEVLINK_FAMILY_NAME "devlink"
-
-#define DEVLINK_CMD_PORT_GET 5
-#if SYZ_EXECUTOR || SYZ_DEVLINK_PCI
-#define DEVLINK_CMD_RELOAD 37
-#endif
-#define DEVLINK_ATTR_BUS_NAME 1
-#define DEVLINK_ATTR_DEV_NAME 2
-#define DEVLINK_ATTR_NETDEV_NAME 7
-#if SYZ_EXECUTOR || SYZ_DEVLINK_PCI
-#define DEVLINK_ATTR_NETNS_FD 138
-#endif
 
 #if SYZ_EXECUTOR || SYZ_DEVLINK_PCI
 static void netlink_devlink_netns_move(const char* bus_name, const char* dev_name, int netns_fd)
@@ -806,7 +781,7 @@ static void netlink_devlink_netns_move(const char* bus_name, const char* dev_nam
 	if (sock == -1)
 		fail("socket(AF_NETLINK) failed");
 
-	id = netlink_query_family_id(&nlmsg, sock, DEVLINK_FAMILY_NAME, true);
+	id = netlink_query_family_id(&nlmsg, sock, DEVLINK_GENL_NAME, true);
 	if (id == -1)
 		goto error;
 
@@ -843,7 +818,7 @@ static void initialize_devlink_ports(const char* bus_name, const char* dev_name,
 	if (rtsock == -1)
 		fail("socket(AF_NETLINK) failed");
 
-	id = netlink_query_family_id(&nlmsg, sock, DEVLINK_FAMILY_NAME, true);
+	id = netlink_query_family_id(&nlmsg, sock, DEVLINK_GENL_NAME, true);
 	if (id == -1)
 		goto error;
 
@@ -864,7 +839,7 @@ static void initialize_devlink_ports(const char* bus_name, const char* dev_name,
 	while ((len = netlink_next_msg(&nlmsg, offset, total_len)) != -1) {
 		struct nlattr* attr = (struct nlattr*)(nlmsg.buf + offset + NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(genlhdr)));
 		for (; (char*)attr < nlmsg.buf + offset + len; attr = (struct nlattr*)((char*)attr + NLMSG_ALIGN(attr->nla_len))) {
-			if (attr->nla_type == DEVLINK_ATTR_NETDEV_NAME) {
+			if (attr->nla_type == DEVLINK_ATTR_PORT_NETDEV_NAME) {
 				char* port_name;
 				char netdev_name[IFNAMSIZ];
 				port_name = (char*)(attr + 1);
@@ -1220,6 +1195,7 @@ static int runcmdline(char* cmdline)
 #include <linux/if_tun.h>
 #include <linux/ip.h>
 #include <linux/tcp.h>
+#include <rdma/rdma_netlink.h>
 
 // Addresses are chosen to be in the same subnet as tun addresses.
 #define DEV_IPV4 "172.20.20.%d"
@@ -1238,41 +1214,7 @@ static void netdevsim_add(unsigned int addr, unsigned int port_count)
 	}
 }
 
-#define WG_GENL_NAME "wireguard"
-enum wg_cmd {
-	WG_CMD_GET_DEVICE,
-	WG_CMD_SET_DEVICE,
-};
-enum wgdevice_attribute {
-	WGDEVICE_A_UNSPEC,
-	WGDEVICE_A_IFINDEX,
-	WGDEVICE_A_IFNAME,
-	WGDEVICE_A_PRIVATE_KEY,
-	WGDEVICE_A_PUBLIC_KEY,
-	WGDEVICE_A_FLAGS,
-	WGDEVICE_A_LISTEN_PORT,
-	WGDEVICE_A_FWMARK,
-	WGDEVICE_A_PEERS,
-};
-enum wgpeer_attribute {
-	WGPEER_A_UNSPEC,
-	WGPEER_A_PUBLIC_KEY,
-	WGPEER_A_PRESHARED_KEY,
-	WGPEER_A_FLAGS,
-	WGPEER_A_ENDPOINT,
-	WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
-	WGPEER_A_LAST_HANDSHAKE_TIME,
-	WGPEER_A_RX_BYTES,
-	WGPEER_A_TX_BYTES,
-	WGPEER_A_ALLOWEDIPS,
-	WGPEER_A_PROTOCOL_VERSION,
-};
-enum wgallowedip_attribute {
-	WGALLOWEDIP_A_UNSPEC,
-	WGALLOWEDIP_A_FAMILY,
-	WGALLOWEDIP_A_IPADDR,
-	WGALLOWEDIP_A_CIDR_MASK,
-};
+#include <linux/wireguard.h>
 
 static void netlink_wireguard_setup(void)
 {
@@ -1615,8 +1557,10 @@ static void initialize_netdevices(void)
 	    {"vlan1", ETH_ALEN},
 	    {"macvlan0", ETH_ALEN},
 	    {"macvlan1", ETH_ALEN},
-	    {"ipvlan0", ETH_ALEN},
-	    {"ipvlan1", ETH_ALEN},
+	    // ipvlan/ipvtap do not support changing MAC (they share the MAC of the lower device),
+	    // so requesting a MAC change fails the whole link change request and keeps them down.
+	    {"ipvlan0", 0},
+	    {"ipvlan1", 0},
 	    {"veth0_macvtap", ETH_ALEN},
 	    {"veth1_macvtap", ETH_ALEN},
 	    {"macvtap0", ETH_ALEN},
@@ -1630,6 +1574,7 @@ static void initialize_netdevices(void)
 	    {"wg0", 0},
 	    {"wg1", 0},
 	    {"wg2", 0},
+	    {"ipvtap0", 0},
 	};
 	int sock = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
 	if (sock == -1)
@@ -1675,6 +1620,7 @@ static void initialize_netdevices(void)
 	netlink_add_vlan(&nlmsg, sock, "vlan1", "veth0_vlan", 1, htons(ETH_P_8021AD));
 	netlink_add_macvlan(&nlmsg, sock, "macvlan0", "veth1_vlan");
 	netlink_add_macvlan(&nlmsg, sock, "macvlan1", "veth1_vlan");
+	netlink_add_linked(&nlmsg, sock, "ipvtap", "ipvtap0", "veth0_vlan");
 	netlink_add_ipvlan(&nlmsg, sock, "ipvlan0", "veth0_vlan", IPVLAN_MODE_L2, 0);
 	netlink_add_ipvlan(&nlmsg, sock, "ipvlan1", "veth0_vlan", IPVLAN_MODE_L3S, IPVLAN_F_VEPA);
 
@@ -1718,6 +1664,37 @@ static void initialize_netdevices(void)
 	close(sock);
 }
 
+static void netlink_add_rxe(void)
+{
+	if (access("/dev/infiniband/uverbs0", F_OK) == 0)
+		return;
+	int sock = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	if (sock == -1)
+		return;
+	int rdma = socket(AF_NETLINK, SOCK_RAW, NETLINK_RDMA);
+	if (rdma == -1) {
+		close(sock);
+		return;
+	}
+	netlink_add_device(&nlmsg, sock, "dummy", "rxe_eth0");
+	netlink_add_addr4(&nlmsg, sock, "rxe_eth0", "172.20.20.170");
+	netlink_add_addr6(&nlmsg, sock, "rxe_eth0", "fe80::aa");
+	uint8 macaddr[ETH_ALEN] = {0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa};
+	netlink_device_change(&nlmsg, sock, "rxe_eth0", true, 0, macaddr, ETH_ALEN, NULL);
+
+	uint16 type = RDMA_NL_GET_TYPE(RDMA_NL_NLDEV, RDMA_NLDEV_CMD_NEWLINK);
+	netlink_init(&nlmsg, type, 0, NULL, 0);
+	netlink_attr(&nlmsg, RDMA_NLDEV_ATTR_DEV_NAME, "rxe0", 5);
+	netlink_attr(&nlmsg, RDMA_NLDEV_ATTR_LINK_TYPE, "rxe", 4);
+	netlink_attr(&nlmsg, RDMA_NLDEV_ATTR_NDEV_NAME, "rxe_eth0", 9);
+	int err = netlink_send_ext(&nlmsg, rdma, 0, NULL, false);
+	if (err < 0) {
+		debug("netlink: add rxe0 on rxe_eth0: %s\n", strerror(errno));
+	}
+	close(rdma);
+	close(sock);
+}
+
 // Same as initialize_netdevices, but called in init net namespace.
 static void initialize_netdevices_init(void)
 {
@@ -1758,6 +1735,8 @@ static void initialize_netdevices_init(void)
 		netlink_device_change(&nlmsg, sock, dev, !devtypes[i].noup, 0, &macaddr, macsize, NULL);
 	}
 	close(sock);
+
+	netlink_add_rxe();
 
 #if SYZ_EXECUTOR || SYZ_NIC_VF
 	find_vf_interface();
@@ -2521,8 +2500,8 @@ struct btf_header {
 	__u32 str_len;
 };
 
-#define BTF_INFO_KIND(info) (((info) >> 24) & 0x0f)
-#define BTF_INFO_VLEN(info) ((info) & 0xffff)
+#define BTF_INFO_KIND(info) (((info) >> 24) & 0x7f)
+#define BTF_INFO_VLEN(info) ((info) & 0xffffff)
 
 #define BTF_KIND_INT 1
 #define BTF_KIND_ARRAY 3
@@ -2532,6 +2511,8 @@ struct btf_header {
 #define BTF_KIND_FUNC_PROTO 13
 #define BTF_KIND_VAR 14
 #define BTF_KIND_DATASEC 15
+#define BTF_KIND_DECL_TAG 17
+#define BTF_KIND_ENUM64 19
 
 struct btf_type {
 	__u32 name_off;
@@ -2574,6 +2555,16 @@ struct btf_var_secinfo {
 	__u32 size;
 };
 
+struct btf_decl_tag {
+	__s32 component_idx;
+};
+
+struct btf_enum64 {
+	__u32 name_off;
+	__u32 val_lo32;
+	__u32 val_hi32;
+};
+
 // Set the limit on the maximum size of btf/vmlinux to be 10 MiB.
 #define VMLINUX_MAX_SUPPORT_SIZE (10 * 1024 * 1024)
 
@@ -2597,14 +2588,17 @@ static char* read_btf_vmlinux()
 		ssize_t ret = read(fd, buf + bytes_read,
 				   VMLINUX_MAX_SUPPORT_SIZE - bytes_read);
 
-		if (ret < 0 || bytes_read + ret == VMLINUX_MAX_SUPPORT_SIZE)
+		if (ret < 0 || bytes_read + ret == VMLINUX_MAX_SUPPORT_SIZE) {
+			close(fd);
 			return NULL;
+		}
 
 		if (ret == 0)
 			break;
 
 		bytes_read += ret;
 	}
+	close(fd);
 
 	is_read = true;
 	return buf;
@@ -2669,6 +2663,12 @@ static long syz_btf_id_by_name(volatile long a0)
 		case BTF_KIND_DATASEC:
 			skip = sizeof(struct btf_var_secinfo) * vlen;
 			break;
+		case BTF_KIND_DECL_TAG:
+			skip = sizeof(struct btf_decl_tag);
+			break;
+		case BTF_KIND_ENUM64:
+			skip = sizeof(struct btf_enum64) * vlen;
+			break;
 		default:
 			skip = 0;
 		}
@@ -2684,7 +2684,6 @@ static long syz_btf_id_by_name(volatile long a0)
 
 // Same as memcpy except that it accepts offset to dest and src.
 #if SYZ_EXECUTOR || __NR_syz_memcpy_off
-#if GOARCH_386 || GOARCH_amd64 || GOARCH_arm64 || GOARCH_mips64le || GOARCH_ppc64le || GOARCH_s390x || GOARCH_riscv64
 static long syz_memcpy_off(volatile long a0, volatile long a1, volatile long a2, volatile long a3, volatile long a4)
 {
 	// C:       syz_memcpy_off(void* dest, uint32 dest_off, void* src, uint32 src_off, size_t n)
@@ -2698,7 +2697,6 @@ static long syz_memcpy_off(volatile long a0, volatile long a1, volatile long a2,
 
 	return (long)memcpy(dest + dest_off, src + src_off, n);
 }
-#endif
 #endif
 
 #if SYZ_EXECUTOR || __NR_syz_create_resource
@@ -2760,36 +2758,38 @@ static long syz_extract_tcp_res(volatile long a0, volatile long a1, volatile lon
 	// We just need this to be large enough to hold headers that we parse (ethernet/ip/tcp).
 	// Rest of the packet (if any) will be silently truncated which is fine.
 	char data[1000];
-	int rv = read_tun(&data[0], sizeof(data));
-	if (rv == -1)
-		return (uintptr_t)-1;
-	size_t length = rv;
-	debug_dump_data(data, length);
-
-	if (length < sizeof(struct ethhdr))
-		return (uintptr_t)-1;
-	struct ethhdr* ethhdr = (struct ethhdr*)&data[0];
-
 	struct tcphdr* tcphdr = 0;
-	if (ethhdr->h_proto == htons(ETH_P_IP)) {
-		if (length < sizeof(struct ethhdr) + sizeof(struct iphdr))
+	while (!tcphdr) {
+		int rv = read_tun(&data[0], sizeof(data));
+		if (rv <= 0)
 			return (uintptr_t)-1;
-		struct iphdr* iphdr = (struct iphdr*)&data[sizeof(struct ethhdr)];
-		if (iphdr->protocol != IPPROTO_TCP)
-			return (uintptr_t)-1;
-		if (length < sizeof(struct ethhdr) + iphdr->ihl * 4 + sizeof(struct tcphdr))
-			return (uintptr_t)-1;
-		tcphdr = (struct tcphdr*)&data[sizeof(struct ethhdr) + iphdr->ihl * 4];
-	} else {
-		if (length < sizeof(struct ethhdr) + sizeof(struct ipv6hdr))
-			return (uintptr_t)-1;
-		struct ipv6hdr* ipv6hdr = (struct ipv6hdr*)&data[sizeof(struct ethhdr)];
-		// TODO: parse and skip extension headers.
-		if (ipv6hdr->nexthdr != IPPROTO_TCP)
-			return (uintptr_t)-1;
-		if (length < sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + sizeof(struct tcphdr))
-			return (uintptr_t)-1;
-		tcphdr = (struct tcphdr*)&data[sizeof(struct ethhdr) + sizeof(struct ipv6hdr)];
+		size_t length = rv;
+		debug_dump_data(data, length);
+
+		if (length < sizeof(struct ethhdr))
+			continue;
+		struct ethhdr* ethhdr = (struct ethhdr*)&data[0];
+
+		if (ethhdr->h_proto == htons(ETH_P_IP)) {
+			if (length < sizeof(struct ethhdr) + sizeof(struct iphdr))
+				continue;
+			struct iphdr* iphdr = (struct iphdr*)&data[sizeof(struct ethhdr)];
+			if (iphdr->protocol != IPPROTO_TCP || iphdr->ihl < 5)
+				continue;
+			if (length < sizeof(struct ethhdr) + iphdr->ihl * 4 + sizeof(struct tcphdr))
+				continue;
+			tcphdr = (struct tcphdr*)&data[sizeof(struct ethhdr) + iphdr->ihl * 4];
+		} else if (ethhdr->h_proto == htons(ETH_P_IPV6)) {
+			if (length < sizeof(struct ethhdr) + sizeof(struct ipv6hdr))
+				continue;
+			struct ipv6hdr* ipv6hdr = (struct ipv6hdr*)&data[sizeof(struct ethhdr)];
+			// TODO: parse and skip extension headers.
+			if (ipv6hdr->nexthdr != IPPROTO_TCP)
+				continue;
+			if (length < sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + sizeof(struct tcphdr))
+				continue;
+			tcphdr = (struct tcphdr*)&data[sizeof(struct ethhdr) + sizeof(struct ipv6hdr)];
+		}
 	}
 
 	struct tcp_resources* res = (struct tcp_resources*)a0;
@@ -3394,7 +3394,7 @@ static long syz_genetlink_get_family_id(volatile long name, volatile long sock_a
 // creating and initializing the underlying file backing the loop device and
 // returns the fds to the file and device.
 // Returns 0 on success, -1 otherwise.
-static int setup_loop_device(unsigned char* data, unsigned long size, const char* loopname, int* loopfd_p)
+static int setup_loop_device(unsigned char* data, unsigned long size, unsigned long extra_space, const char* loopname, int* loopfd_p)
 {
 	int err = 0, loopfd = -1;
 	int memfd = syscall(__NR_memfd_create, "syzkaller", 0);
@@ -3406,6 +3406,12 @@ static int setup_loop_device(unsigned char* data, unsigned long size, const char
 		err = errno;
 		debug("setup_loop_device: could not decompress data: %d\n", errno);
 		goto error_close_memfd;
+	}
+	if (extra_space) {
+		off_t cur = lseek(memfd, 0, SEEK_END);
+		if (cur >= 0 && ftruncate(memfd, cur + extra_space)) {
+			debug("setup_loop_device: ftruncate failed: %d\n", errno);
+		}
 	}
 
 	loopfd = open(loopname, O_RDWR);
@@ -3444,7 +3450,7 @@ error:
 
 static void reset_loop_device(const char* loopname)
 {
-	int loopfd = open(loopname, O_RDWR);
+	int loopfd = open(loopname, O_RDONLY);
 	if (loopfd == -1) {
 		debug("reset_loop_device: open failed: %d\n", errno);
 		return;
@@ -3468,7 +3474,7 @@ static long syz_read_part_table(volatile unsigned long size, volatile long image
 	char loopname[64];
 
 	snprintf(loopname, sizeof(loopname), "/dev/loop%llu", procid);
-	if (setup_loop_device(data, size, loopname, &loopfd) == -1)
+	if (setup_loop_device(data, size, 0, loopname, &loopfd) == -1)
 		return -1;
 
 	struct loop_info64 info;
@@ -3543,7 +3549,8 @@ static long syz_mount_image(
 		// filesystem image.
 		memset(loopname, 0, sizeof(loopname));
 		snprintf(loopname, sizeof(loopname), "/dev/loop%llu", procid);
-		if (setup_loop_device(data, size, loopname, &loopfd) == -1)
+		unsigned long extra_space = strncmp(fs, "ext", 3) == 0 ? (16 << 20) : 0;
+		if (setup_loop_device(data, size, extra_space, loopname, &loopfd) == -1)
 			return -1;
 		// If BLK_DEV_WRITE_MOUNTED is set, we won't be able to mount()
 		// while holding the loop device fd.
@@ -3599,10 +3606,11 @@ static long syz_mount_image(
 		goto error_clear_loop;
 	}
 	if (change_dir) {
-		res = chdir(target);
-		if (res == -1) {
+		if (chdir(target) == -1) {
 			debug("syz_mount_image > chdir error: %d\n", errno);
 			err = errno;
+			close(res);
+			res = -1;
 		}
 	}
 
@@ -3615,7 +3623,7 @@ error_clear_loop:
 #endif
 
 #if SYZ_EXECUTOR || __NR_syz_kvm_setup_cpu || __NR_syz_kvm_vgic_v3_setup || __NR_syz_kvm_setup_syzos_vm || __NR_syz_kvm_add_vcpu || __NR_syz_kvm_assert_syzos_uexit || __NR_syz_kvm_assert_reg || __NR_syz_kvm_assert_syzos_kvm_exit
-#if !GOARCH_arm && !GOARCH_loong64
+#if !GOARCH_arm
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/kvm.h>
@@ -3634,6 +3642,8 @@ error_clear_loop:
 #include "common_kvm_ppc64.h"
 #elif GOARCH_riscv64
 #include "common_kvm_riscv64.h"
+#elif GOARCH_loong64
+#include "common_kvm_loong64.h"
 #elif SYZ_EXECUTOR || __NR_syz_kvm_setup_cpu
 static volatile long syz_kvm_setup_cpu(volatile long a0, volatile long a1, volatile long a2, volatile long a3, volatile long a4, volatile long a5, volatile long a6, volatile long a7)
 {
@@ -3907,8 +3917,18 @@ static void checkpoint_arptables(void)
 		strcpy(entries.name, table->name);
 		entries.size = table->info.size;
 		optlen = sizeof(entries) - sizeof(entries.entrytable) + table->info.size;
-		if (getsockopt(fd, SOL_IP, ARPT_SO_GET_ENTRIES, &entries, &optlen))
+		if (getsockopt(fd, SOL_IP, ARPT_SO_GET_ENTRIES, &entries, &optlen)) {
+#if GOARCH_386 || GOARCH_arm
+			// Linux commit 0bd7ed1a3263 ("netfilter: arp_tables: remove the 32bit
+			// compat interface") removed 32-bit compat support for ARPT_SO_GET_ENTRIES,
+			// causing it to fail with EINVAL on 64-bit kernels due to struct size mismatch.
+			if (errno == EINVAL) {
+				table->info.valid_hooks = 0;
+				continue;
+			}
+#endif
 			failmsg("arptable checkpoint: getsockopt(ARPT_SO_GET_ENTRIES) failed", "table=%s", table->name);
+		}
 		table->replace.valid_hooks = table->info.valid_hooks;
 		table->replace.num_entries = table->info.num_entries;
 		table->replace.size = table->info.size;
@@ -4340,6 +4360,68 @@ static void initialize_cgroups()
 static void setup_gadgetfs();
 static void setup_binderfs();
 static void setup_fusectl();
+#if SYZ_EXECUTOR || (SYZ_NET_DEVICES && SYZ_SANDBOX_NONE)
+#include <fcntl.h>
+#include <net/if.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+
+static void setup_tap_dev(const char* cls, const char* dev, const char* node)
+{
+	unsigned ifindex = if_nametoindex(dev);
+	if (!ifindex) {
+		debug("setup_tap_dev: %s does not exist\n", dev);
+		return;
+	}
+	char path[128], buf[32] = {};
+	snprintf(path, sizeof(path), "./syz-tmp/net_sys/class/%s/tap%u/dev", cls, ifindex);
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		debug("setup_tap_dev: open(%s) failed: %d\n", path, errno);
+		return;
+	}
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	unsigned maj = 0, min = 0;
+	if (n <= 0 || sscanf(buf, "%u:%u", &maj, &min) != 2) {
+		debug("setup_tap_dev: failed to parse %s\n", path);
+		return;
+	}
+	if (mknod(node, S_IFCHR | 0666, makedev(maj, min))) {
+		debug("setup_tap_dev: mknod(%s) failed: %d\n", node, errno);
+	}
+}
+
+static void setup_tap_devs(void)
+{
+#if SYZ_EXECUTOR
+	// mknod() of character devices requires CAP_MKNOD in the initial user namespace,
+	// so the nodes can only be created with sandbox=none.
+	if (!flag_net_devices || !flag_sandbox_none)
+		return;
+#endif
+	// Note: the nodes become stale if a program deletes and re-creates the devices.
+	// macvtap0 and ipvtap0 are created per executor proc after unshare(CLONE_NEWNET),
+	// and tap_get_minor() allocates their minor numbers from a global IDR across all procs.
+	// Because sysfs pins its superblock to the network namespace active at mount() time,
+	// the global /sys (mounted in init_net) hides macvtap/ipvtap entries for this netns,
+	// so we temporarily mount a netns-local sysfs to read tap<ifindex>/dev.
+	if (mkdir("./syz-tmp/net_sys", 0700)) {
+		debug("setup_tap_devs: mkdir(./syz-tmp/net_sys) failed: %d\n", errno);
+		return;
+	}
+	if (mount("sysfs", "./syz-tmp/net_sys", "sysfs", 0, NULL)) {
+		debug("setup_tap_devs: mount(sysfs) failed: %d\n", errno);
+		rmdir("./syz-tmp/net_sys");
+		return;
+	}
+	setup_tap_dev("macvtap", "macvtap0", "./syz-tmp/newroot/macvtap0");
+	setup_tap_dev("ipvtap", "ipvtap0", "./syz-tmp/newroot/ipvtap0");
+	umount2("./syz-tmp/net_sys", MNT_DETACH);
+	rmdir("./syz-tmp/net_sys");
+}
+#endif
 // Mount tmpfs and chroot into it in sandbox=none and sandbox=namespace.
 // This is to prevent persistent changes to the root file system (e.g. setting attributes) that may
 // hinder fuzzing.
@@ -4396,6 +4478,9 @@ static void sandbox_common_mount_tmpfs(void)
 
 #if SYZ_EXECUTOR || SYZ_CGROUPS
 	initialize_cgroups();
+#endif
+#if SYZ_EXECUTOR || (SYZ_NET_DEVICES && SYZ_SANDBOX_NONE)
+	setup_tap_devs();
 #endif
 	if (mkdir("./syz-tmp/pivot", 0777))
 		fail("mkdir failed");
@@ -4462,8 +4547,15 @@ static void setup_binderfs()
 		debug("mkdir(/dev/binderfs) failed: %d\n", errno);
 	}
 
-	if (mount("binder", "/dev/binderfs", "binder", 0, NULL)) {
-		debug("mount of binder at /dev/binderfs failed: %d\n", errno);
+	// stats=global makes binderfs create binder_logs/{stats,state,transactions,proc}.
+	// The option may be unsupported (old kernels) or require CAP_SYS_ADMIN in the
+	// initial user namespace (fails under sandbox=namespace). If it fails for any
+	// reason, mount binderfs without it.
+	if (mount("binder", "/dev/binderfs", "binder", 0, "stats=global")) {
+		debug("mount of binder at /dev/binderfs with stats=global failed: %d\n", errno);
+		if (mount("binder", "/dev/binderfs", "binder", 0, NULL)) {
+			debug("mount of binder at /dev/binderfs failed: %d\n", errno);
+		}
 	}
 #if !SYZ_EXECUTOR && !SYZ_USE_TMP_DIR
 	// Do a local symlink right away.
@@ -5279,7 +5371,7 @@ static void reset_loop()
 #if SYZ_EXECUTOR || __NR_syz_mount_image || __NR_syz_read_part_table
 	char buf[64];
 	snprintf(buf, sizeof(buf), "/dev/loop%llu", procid);
-	int loopfd = open(buf, O_RDWR);
+	int loopfd = open(buf, O_RDONLY);
 	if (loopfd != -1) {
 		ioctl(loopfd, LOOP_CLR_FD, 0);
 		close(loopfd);
@@ -6343,4 +6435,246 @@ static long syz_kfuzztest_run(volatile long test_name_ptr, volatile long input_d
 	return 0;
 }
 
+#endif
+
+#if SYZ_EXECUTOR || __NR_syz_vhost_vsock_setup || __NR_syz_vhost_vsock_send
+#include <errno.h>
+#include <fcntl.h>
+// linux/vhost.h pulls in linux/virtio_ring.h, whose legacy vring_init() does not compile as C++.
+#define VIRTIO_RING_NO_LEGACY
+#include <linux/vhost.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+// The fuzzed kernel is the vhost-vsock host and the executor plays the guest. The guest state
+// lives in the vma the program passes to syz_vhost_vsock_setup(): one page with the bookkeeping
+// struct and both split virtqueues (rx = host->guest, tx = guest->host), then one fixed buffer
+// per descriptor. The whole area is identity-mapped into the device with VHOST_SET_MEM_TABLE.
+// A tx descriptor carries one packet; rx descriptors are handed back to the host once used.
+#define VHOST_VSOCK_VQ_RX 0
+#define VHOST_VSOCK_VQ_TX 1
+// 16 descriptors keep the rings within one page; one page per buffer holds the largest packet
+// virtio_vsock_pkt describes, and the host splits larger replies across several buffers.
+#define VHOST_VSOCK_RING_NUM 16
+#define VHOST_VSOCK_BUF_SIZE 4096
+#define VHOST_VSOCK_VQ_BYTES (VHOST_VSOCK_RING_NUM * VHOST_VSOCK_BUF_SIZE)
+#define VHOST_VSOCK_VIRTIO_F_VERSION_1 32
+#define VHOST_VSOCK_VIRTIO_F_SEQPACKET 1
+#define VHOST_VSOCK_DESC_F_WRITE 2
+#define VHOST_VSOCK_HOST_CID 2
+
+// Split virtqueue layout (virtio 1.x, all fields little-endian). vhost needs the used ring
+// 4-byte aligned, which the struct layout provides.
+struct vhost_vsock_vring {
+	struct {
+		uint64 addr;
+		uint32 len;
+		uint16 flags;
+		uint16 next;
+	} desc[VHOST_VSOCK_RING_NUM];
+	struct {
+		uint16 flags;
+		uint16 idx;
+		uint16 ring[VHOST_VSOCK_RING_NUM];
+	} avail;
+	struct {
+		uint16 flags;
+		uint16 idx;
+		struct {
+			uint32 id;
+			uint32 len;
+		} ring[VHOST_VSOCK_RING_NUM];
+	} used;
+};
+
+struct vhost_vsock_hdr {
+	uint64 src_cid;
+	uint64 dst_cid;
+	uint32 src_port;
+	uint32 dst_port;
+	uint32 len;
+	uint16 type;
+	uint16 op;
+	uint32 flags;
+	uint32 buf_alloc;
+	uint32 fwd_cnt;
+} __attribute__((packed));
+
+struct vhost_vsock_guest {
+	int fd;
+	int kick[2];
+	uint64 cid;
+	uint16 avail_idx[2];
+	uint16 rx_used_idx;
+	struct vhost_vsock_vring vq[2];
+};
+
+#define VHOST_VSOCK_MEM_SIZE (4096 + 2 * VHOST_VSOCK_VQ_BYTES)
+
+static char* vhost_vsock_guest_buf(struct vhost_vsock_guest* guest, int vq, unsigned id)
+{
+	return (char*)guest + 4096 + vq * VHOST_VSOCK_VQ_BYTES + id * VHOST_VSOCK_BUF_SIZE;
+}
+#endif
+
+#if SYZ_EXECUTOR || __NR_syz_vhost_vsock_setup
+static int vhost_vsock_guest_setup_vq(struct vhost_vsock_guest* guest, int vq)
+{
+	struct vhost_vsock_vring* vr = &guest->vq[vq];
+	for (unsigned i = 0; i < VHOST_VSOCK_RING_NUM; i++) {
+		vr->desc[i].addr = htole64((uintptr_t)vhost_vsock_guest_buf(guest, vq, i));
+		vr->desc[i].len = htole32(VHOST_VSOCK_BUF_SIZE);
+		vr->desc[i].flags = htole16(vq == VHOST_VSOCK_VQ_RX ? VHOST_VSOCK_DESC_F_WRITE : 0);
+	}
+	guest->kick[vq] = eventfd(0, 0);
+	if (guest->kick[vq] == -1)
+		return -1;
+	struct vhost_vring_state num = {(unsigned)vq, VHOST_VSOCK_RING_NUM};
+	struct vhost_vring_addr addr = {};
+	addr.index = vq;
+	addr.desc_user_addr = (uintptr_t)&vr->desc;
+	addr.avail_user_addr = (uintptr_t)&vr->avail;
+	addr.used_user_addr = (uintptr_t)&vr->used;
+	struct vhost_vring_file kick = {(unsigned)vq, guest->kick[vq]};
+	if (ioctl(guest->fd, VHOST_SET_VRING_NUM, &num) || ioctl(guest->fd, VHOST_SET_VRING_ADDR, &addr) ||
+	    ioctl(guest->fd, VHOST_SET_VRING_KICK, &kick))
+		return -1;
+	return 0;
+}
+
+// syz_vhost_vsock_setup(cid, mem) opens /dev/vhost-vsock, sets up the guest state and the
+// virtqueues in mem, assigns guest CID cid, posts all rx buffers and starts the device. Returns
+// the guest state pointer, which syz_vhost_vsock_send() takes as its first argument.
+static long syz_vhost_vsock_setup(volatile long a0, volatile long a1)
+{
+	struct vhost_vsock_guest* guest = (struct vhost_vsock_guest*)a1;
+	int err = 0;
+	memset(guest, 0, sizeof(*guest));
+	guest->cid = a0;
+	guest->kick[0] = guest->kick[1] = -1;
+	guest->fd = open("/dev/vhost-vsock", O_RDWR);
+	if (guest->fd == -1)
+		return -1;
+	// The host reaches the rings and buffers through this table. Guest physical addresses equal
+	// our virtual addresses, so descriptors can point straight at the buffers.
+	union {
+		struct vhost_memory mem;
+		char buf[sizeof(struct vhost_memory) + sizeof(struct vhost_memory_region)];
+	} table = {};
+	table.mem.nregions = 1;
+	table.mem.regions[0].guest_phys_addr = (uintptr_t)guest;
+	table.mem.regions[0].userspace_addr = (uintptr_t)guest;
+	table.mem.regions[0].memory_size = VHOST_VSOCK_MEM_SIZE;
+	// VIRTIO_F_VERSION_1 makes the rings and packet headers little-endian on every arch.
+	uint64 features = (1ULL << VHOST_VSOCK_VIRTIO_F_VERSION_1) | (1ULL << VHOST_VSOCK_VIRTIO_F_SEQPACKET);
+	int running = 1;
+	if (ioctl(guest->fd, VHOST_SET_OWNER, 0))
+		goto fail;
+	if (ioctl(guest->fd, VHOST_SET_FEATURES, &features)) {
+		// Kernels before 5.14 do not know VIRTIO_VSOCK_F_SEQPACKET.
+		features = 1ULL << VHOST_VSOCK_VIRTIO_F_VERSION_1;
+		if (ioctl(guest->fd, VHOST_SET_FEATURES, &features))
+			goto fail;
+	}
+	if (ioctl(guest->fd, VHOST_SET_MEM_TABLE, &table))
+		goto fail;
+	if (vhost_vsock_guest_setup_vq(guest, VHOST_VSOCK_VQ_RX) || vhost_vsock_guest_setup_vq(guest, VHOST_VSOCK_VQ_TX))
+		goto fail;
+	// Give the host all rx buffers for the packets it sends to the guest.
+	for (unsigned i = 0; i < VHOST_VSOCK_RING_NUM; i++)
+		guest->vq[VHOST_VSOCK_VQ_RX].avail.ring[i] = htole16(i);
+	guest->avail_idx[VHOST_VSOCK_VQ_RX] = VHOST_VSOCK_RING_NUM;
+	guest->vq[VHOST_VSOCK_VQ_RX].avail.idx = htole16(VHOST_VSOCK_RING_NUM);
+	if (ioctl(guest->fd, VHOST_VSOCK_SET_GUEST_CID, &guest->cid) || ioctl(guest->fd, VHOST_VSOCK_SET_RUNNING, &running))
+		goto fail;
+	return (long)guest;
+fail:
+	err = errno;
+	debug("syz_vhost_vsock_setup: failed: %d\n", err);
+	for (int vq = 0; vq < 2; vq++) {
+		if (guest->kick[vq] != -1)
+			close(guest->kick[vq]);
+	}
+	close(guest->fd);
+	guest->fd = -1;
+	errno = err;
+	return -1;
+}
+#endif
+
+#if SYZ_EXECUTOR || __NR_syz_vhost_vsock_send
+static void vhost_vsock_guest_kick(struct vhost_vsock_guest* guest, int vq)
+{
+	uint64 one = 1;
+	__sync_synchronize();
+	guest->vq[vq].avail.idx = htole16(guest->avail_idx[vq]);
+	__sync_synchronize();
+	if (write(guest->kick[vq], &one, sizeof(one)) != sizeof(one)) {
+		debug("syz_vhost_vsock: kick(%d) failed: %d\n", vq, errno);
+	}
+}
+
+// syz_vhost_vsock_send(guest, pkt, len) puts one packet on the tx virtqueue of a device created by
+// syz_vhost_vsock_setup() and kicks the host. pkt is a virtio_vsock_hdr without the two CIDs,
+// which the executor fills in, followed by the payload.
+static long syz_vhost_vsock_send(volatile long a0, volatile long a1, volatile long a2)
+{
+	struct vhost_vsock_guest* guest = (struct vhost_vsock_guest*)a0;
+	const char* pkt = (const char*)a1;
+	size_t len = a2;
+	const size_t cids = offsetof(struct vhost_vsock_hdr, src_port);
+	if (!guest || guest->fd == -1) {
+		errno = EBADF;
+		return -1;
+	}
+	if (len > VHOST_VSOCK_BUF_SIZE - cids) {
+		errno = EMSGSIZE;
+		return -1;
+	}
+	// Hand back the rx buffers the host has filled since the last call so that it never runs
+	// out of space for replies.
+	struct vhost_vsock_vring* rx = &guest->vq[VHOST_VSOCK_VQ_RX];
+	bool rx_added = false;
+	while (guest->rx_used_idx != le16toh(rx->used.idx)) {
+		__sync_synchronize();
+		uint16 id = le32toh(rx->used.ring[guest->rx_used_idx++ % VHOST_VSOCK_RING_NUM].id);
+		rx->avail.ring[guest->avail_idx[VHOST_VSOCK_VQ_RX]++ % VHOST_VSOCK_RING_NUM] = htole16(id);
+		rx_added = true;
+	}
+	if (rx_added)
+		vhost_vsock_guest_kick(guest, VHOST_VSOCK_VQ_RX);
+	// The host consumes tx descriptors in order, so a slot is free once the used index has
+	// moved past it. A descriptor the host drops without marking it used (a malformed header)
+	// stays busy for the lifetime of the device, so 16 such packets exhaust the ring.
+	struct vhost_vsock_vring* tx = &guest->vq[VHOST_VSOCK_VQ_TX];
+	if ((uint16)(guest->avail_idx[VHOST_VSOCK_VQ_TX] - le16toh(tx->used.idx)) >= VHOST_VSOCK_RING_NUM) {
+		errno = ENOBUFS;
+		return -1;
+	}
+	uint16 id = guest->avail_idx[VHOST_VSOCK_VQ_TX] % VHOST_VSOCK_RING_NUM;
+	struct vhost_vsock_hdr* hdr = (struct vhost_vsock_hdr*)vhost_vsock_guest_buf(guest, VHOST_VSOCK_VQ_TX, id);
+	hdr->src_cid = htole64(guest->cid);
+	hdr->dst_cid = htole64(VHOST_VSOCK_HOST_CID);
+	memcpy(&hdr->src_port, pkt, len);
+	// The descriptions use host byte order for the header; the wire format is little-endian.
+	if (len >= sizeof(*hdr) - cids) {
+		hdr->src_port = htole32(hdr->src_port);
+		hdr->dst_port = htole32(hdr->dst_port);
+		hdr->len = htole32(hdr->len);
+		hdr->type = htole16(hdr->type);
+		hdr->op = htole16(hdr->op);
+		hdr->flags = htole32(hdr->flags);
+		hdr->buf_alloc = htole32(hdr->buf_alloc);
+		hdr->fwd_cnt = htole32(hdr->fwd_cnt);
+	}
+	tx->desc[id].len = htole32(cids + len);
+	tx->avail.ring[id] = htole16(id);
+	guest->avail_idx[VHOST_VSOCK_VQ_TX]++;
+	vhost_vsock_guest_kick(guest, VHOST_VSOCK_VQ_TX);
+	return 0;
+}
 #endif

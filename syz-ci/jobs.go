@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -190,13 +189,28 @@ func (jp *JobProcessor) pollManagerCommits(mgr *Manager) error {
 	if len(resp.Repos) == 0 {
 		return fmt.Errorf("no repos")
 	}
+	repoDir := filepath.Join(jp.baseDir, mgr.managercfg.TargetOS, "kernel")
+	inited := false
+	ensureRepo := func() error {
+		if inited {
+			return nil
+		}
+		if err := jp.initJobRepo(mgr, repoDir); err != nil {
+			return err
+		}
+		inited = true
+		return nil
+	}
 	commits := make(map[string]*vcs.Commit)
 	for i, repo := range resp.Repos {
 		if brokenRepo(repo.URL) {
 			continue
 		}
 		if resp.ReportEmail != "" {
-			commits1, err := jp.pollRepo(mgr, repo.URL, repo.Branch, resp.ReportEmail)
+			if err := ensureRepo(); err != nil {
+				return err
+			}
+			commits1, err := jp.pollRepo(mgr, repoDir, repo.URL, repo.Branch, resp.ReportEmail)
 			if err != nil {
 				jp.Errorf("failed to poll %v %v: %v", repo.URL, repo.Branch, err)
 				continue
@@ -215,7 +229,10 @@ func (jp *JobProcessor) pollManagerCommits(mgr *Manager) error {
 			}
 		}
 		if i == 0 && len(resp.Commits) != 0 {
-			commits1, err := jp.getCommitInfo(mgr, repo.URL, repo.Branch, resp.Commits)
+			if err := ensureRepo(); err != nil {
+				return err
+			}
+			commits1, err := jp.getCommitInfo(mgr, repoDir, repo.URL, repo.Branch, resp.Commits)
 			if err != nil {
 				jp.Errorf("failed to poll %v %v: %v", repo.URL, repo.Branch, err)
 				continue
@@ -244,8 +261,7 @@ func (jp *JobProcessor) pollManagerCommits(mgr *Manager) error {
 	return mgr.dash.UploadCommits(results)
 }
 
-func (jp *JobProcessor) pollRepo(mgr *Manager, URL, branch, reportEmail string) ([]*vcs.Commit, error) {
-	dir := filepath.Join(jp.baseDir, mgr.managercfg.TargetOS, "kernel")
+func (jp *JobProcessor) pollRepo(mgr *Manager, dir, URL, branch, reportEmail string) ([]*vcs.Commit, error) {
 	repo, err := vcs.NewRepo(mgr.managercfg.TargetOS, mgr.managercfg.Type, dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create kernel repo: %w", err)
@@ -256,8 +272,7 @@ func (jp *JobProcessor) pollRepo(mgr *Manager, URL, branch, reportEmail string) 
 	return repo.ExtractFixTagsFromCommits("HEAD", reportEmail)
 }
 
-func (jp *JobProcessor) getCommitInfo(mgr *Manager, URL, branch string, commits []string) ([]*vcs.Commit, error) {
-	dir := filepath.Join(jp.baseDir, mgr.managercfg.TargetOS, "kernel")
+func (jp *JobProcessor) getCommitInfo(mgr *Manager, dir, URL, branch string, commits []string) ([]*vcs.Commit, error) {
 	repo, err := vcs.NewRepo(mgr.managercfg.TargetOS, mgr.managercfg.Type, dir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create kernel repo: %w", err)
@@ -357,6 +372,7 @@ func (jp *JobProcessor) process(job *Job) *dashapi.JobDoneReq {
 	mgrcfg := mgr.jobConfig()
 	mgrcfg.Workdir = filepath.Join(dir, "workdir")
 	repoDir := filepath.Join(dir, "kernel")
+	mgrcfg.KernelBuildSrc = repoDir
 	mgrcfg.KernelSrc = filepath.Join(repoDir, mgr.mgrcfg.KernelSrcSuffix)
 	mgrcfg.Syzkaller = filepath.Join(dir, "gopath", "src", "github.com", "google", "syzkaller")
 	os.RemoveAll(mgrcfg.Workdir)
@@ -371,14 +387,10 @@ func (jp *JobProcessor) process(job *Job) *dashapi.JobDoneReq {
 			Arch:            mgr.managercfg.TargetArch,
 			VMArch:          mgr.managercfg.TargetVMArch,
 			SyzkallerCommit: req.SyzkallerCommit,
+			BuildEnv:        extractBuildEnv(mgr.managercfg),
 		},
 	}
 	job.resp = resp
-	if err := jp.initJobRepo(mgr, repoDir); err != nil {
-		jp.Errorf("failed to init job repo: %v", osutil.VerboseMessage(err))
-		job.resp.Error = []byte(err.Error())
-		return job.resp
-	}
 	resp.Build.KernelRepo = req.KernelRepo
 	resp.Build.KernelBranch = req.KernelBranch
 	resp.Build.KernelConfig = req.KernelConfig
@@ -400,12 +412,17 @@ func (jp *JobProcessor) process(job *Job) *dashapi.JobDoneReq {
 		req.KernelRepo = mgr.mgrcfg.Repo
 		req.KernelBranch = mgr.mgrcfg.Branch
 	}
+	validJobRepo := func(repo string) bool {
+		return vcs.CheckRemoteRepoAddress(repo) || (mgr.mgrcfg.Repo != "" && vcs.SameRepo(repo, mgr.mgrcfg.Repo))
+	}
 	required := []struct {
 		name string
 		ok   bool
 	}{
-		{"kernel repository", req.KernelRepo != "" || req.Type != dashapi.JobTestPatch},
-		{"kernel branch", req.KernelBranch != "" || req.Type != dashapi.JobTestPatch},
+		{"kernel repository", (req.KernelRepo == "" && req.Type != dashapi.JobTestPatch) || validJobRepo(req.KernelRepo)},
+		{"kernel branch", (req.KernelBranch == "" && req.Type != dashapi.JobTestPatch) || isValidJobBranch(req.KernelBranch)},
+		{"merge base repository", req.MergeBaseRepo == "" || validJobRepo(req.MergeBaseRepo)},
+		{"merge base branch", req.MergeBaseRepo == "" || isValidJobBranch(req.MergeBaseBranch)},
 		{"kernel config", len(req.KernelConfig) != 0},
 		{"syzkaller commit", req.SyzkallerCommit != ""},
 		// We either want a normal repro (with options and syz repro text)
@@ -426,6 +443,11 @@ func (jp *JobProcessor) process(job *Job) *dashapi.JobDoneReq {
 	if typ := mgr.managercfg.Type; !vm.AllowsOvercommit(typ) {
 		job.resp.Error = []byte(fmt.Sprintf("testing is not yet supported for %v machine type.", typ))
 		jp.Errorf("%s", job.resp.Error)
+		return job.resp
+	}
+	if err := jp.initJobRepo(mgr, repoDir); err != nil {
+		jp.Errorf("failed to init job repo: %v", osutil.VerboseMessage(err))
+		job.resp.Error = []byte(err.Error())
 		return job.resp
 	}
 
@@ -460,7 +482,11 @@ func (jp *JobProcessor) bisect(job *Job, mgrcfg *mgrconfig.Config) error {
 			return fmt.Errorf("failed to read baseline config: %w", err)
 		}
 	}
-	err := jp.prepareBisectionRepo(mgrcfg, req)
+	var roDirs []string
+	if osutil.IsExist(mgr.kernelBuildDir) {
+		roDirs = []string{mgr.kernelBuildDir}
+	}
+	err := jp.prepareBisectionRepo(mgrcfg, req, roDirs)
 	if err != nil {
 		return err
 	}
@@ -495,16 +521,18 @@ func (jp *JobProcessor) bisect(job *Job, mgrcfg *mgrconfig.Config) error {
 		Ccache:          jp.cfg.Ccache,
 		BuildCPUs:       jp.cfg.BuildCPUs,
 		Kernel: bisect.KernelConfig{
-			Repo:           req.KernelRepo,
-			Branch:         req.KernelBranch,
-			Commit:         req.KernelCommit,
-			CommitTitle:    req.KernelCommitTitle,
-			Cmdline:        mgr.mgrcfg.KernelCmdline,
-			Sysctl:         mgr.mgrcfg.KernelSysctl,
-			Config:         req.KernelConfig,
-			BaselineConfig: baseline,
-			Userspace:      mgr.mgrcfg.Userspace,
-			Backports:      mgr.backportCommits(),
+			Repo:             req.KernelRepo,
+			Branch:           req.KernelBranch,
+			Commit:           req.KernelCommit,
+			CommitTitle:      req.KernelCommitTitle,
+			Cmdline:          mgr.mgrcfg.KernelCmdline,
+			Sysctl:           mgr.mgrcfg.KernelSysctl,
+			Config:           req.KernelConfig,
+			BaselineConfig:   baseline,
+			Userspace:        mgr.mgrcfg.Userspace,
+			BuilderImage:     mgr.mgrcfg.KernelBuilderImage,
+			Backports:        mgr.backportCommits(),
+			RepoReadOnlyDirs: roDirs,
 		},
 		Syzkaller: bisect.SyzkallerConfig{
 			Repo:   jp.cfg.SyzkallerRepo,
@@ -621,7 +649,8 @@ func (jp *JobProcessor) testPatch(job *Job, mgrcfg *mgrconfig.Config) error {
 		return syzBuildErr
 	}
 	dt.Logf("fetching kernel...")
-	repo, err := vcs.NewRepo(mgrcfg.TargetOS, mgrcfg.Type, mgrcfg.KernelSrc)
+	// If the repo was cloned with --reference, git mounts the referenced objects via alternates.
+	repo, err := vcs.NewRepo(mgrcfg.TargetOS, mgrcfg.Type, mgrcfg.KernelBuildSrc)
 	if err != nil {
 		dt.Logf("failed to create kernel repo: %v", osutil.VerboseMessage(err))
 		return fmt.Errorf("failed to create kernel repo: %w", err)
@@ -642,9 +671,12 @@ func (jp *JobProcessor) testPatch(job *Job, mgrcfg *mgrconfig.Config) error {
 		LinkerBin:    mgr.mgrcfg.Linker,
 		CcacheBin:    mgr.mgrcfg.Ccache,
 		UserspaceDir: mgr.mgrcfg.Userspace,
+		BuilderImage: mgr.mgrcfg.KernelBuilderImage,
 		CmdlineFile:  mgr.mgrcfg.KernelCmdline,
 		SysctlFile:   mgr.mgrcfg.KernelSysctl,
 		KernelConfig: req.KernelConfig,
+		BuildCPUs:    jp.cfg.BuildCPUs,
+		Env:          mgr.mgrcfg.KernelBuildEnv,
 	}
 	dt.Logf("cleaning kernel...")
 	if err := env.CleanKernel(buildCfg); err != nil {
@@ -653,22 +685,11 @@ func (jp *JobProcessor) testPatch(job *Job, mgrcfg *mgrconfig.Config) error {
 	}
 	if len(req.Patch) != 0 {
 		dt.Logf("applying patch (%d bytes)...", len(req.Patch))
-		if err := vcs.Patch(mgrcfg.KernelSrc, req.Patch); err != nil {
+		if err := vcs.Patch(mgrcfg.KernelBuildSrc, req.Patch); err != nil {
 			dt.Logf("failed to apply patch: %v", osutil.VerboseMessage(err))
 			return err
 		}
 	}
-
-	// Disable CONFIG_DEBUG_INFO_BTF in the config.
-	// DEBUG_INFO_BTF requires a very new pahole binary, which we don't have on syzbot instances.
-	// Currently we don't enable DEBUG_INFO_BTF, but we have some old bugs with DEBUG_INFO_BTF enabled
-	// (at the time requirements for pahole binary were lower, or maybe the config silently disabled itself).
-	// Testing of patches for these bugs fail now because of the config, so we disable it as a work-around.
-	// Ideally we have a new pahole and then we can remove this hack. That's issue #2096.
-	// pkg/vcs/linux.go also disables it for the bisection process.
-	req.KernelConfig = bytes.ReplaceAll(req.KernelConfig,
-		[]byte("CONFIG_DEBUG_INFO_BTF=y"),
-		[]byte("# CONFIG_DEBUG_INFO_BTF is not set"))
 
 	dt.Logf("building kernel...")
 	kernelConfig, details, err := env.BuildKernel(buildCfg)
@@ -686,7 +707,7 @@ func (jp *JobProcessor) testPatch(job *Job, mgrcfg *mgrconfig.Config) error {
 		}
 	}
 	dt.Logf("testing patch...")
-	results, err := env.Test(3, req.ReproSyz, req.ReproOpts, req.ReproC, false)
+	results, err := env.Test(3, req.ReproSyz, req.ReproOpts, req.ReproC, instance.TestOpts{})
 	if err != nil {
 		dt.Logf("testing failed: %v", osutil.VerboseMessage(err))
 		return fmt.Errorf("%w\n\nsyzkaller build log:\n%s", err, syzBuildLog)
@@ -699,14 +720,24 @@ func (jp *JobProcessor) testPatch(job *Job, mgrcfg *mgrconfig.Config) error {
 	rep := ret.report
 	if rep != nil {
 		dt.Logf("reproduced crash: %v", rep.Title)
-		resp.CrashTitle = rep.Title
-		resp.CrashAltTitles = rep.AltTitles
-		resp.CrashReport = rep.Report
+		fillJobDoneCrash(resp, rep)
 	} else {
 		dt.Logf("testing succeeded, no crash reproduced")
 	}
 	resp.CrashLog = ret.rawOutput
 	return nil
+}
+
+func fillJobDoneCrash(resp *dashapi.JobDoneReq, rep *report.Report) {
+	resp.CrashTitle = rep.Title
+	resp.CrashAltTitles = rep.AltTitles
+	resp.CrashReport = rep.Report
+	resp.CrashRecipients = rep.Recipients.ToDash()
+	if rep.GuiltyFile != "" {
+		resp.CrashGuiltyFiles = []string{rep.GuiltyFile}
+	}
+	resp.CrashCorrupted = rep.Corrupted
+	resp.CrashSuppressed = rep.Suppressed
 }
 
 func (jp *JobProcessor) initJobRepo(mgr *Manager, repoDir string) error {
@@ -721,11 +752,8 @@ func (jp *JobProcessor) initJobRepo(mgr *Manager, repoDir string) error {
 			return fmt.Errorf("failed to chown job repo dir: %w", err)
 		}
 		jp.Logf(0, "cloning job repo from %v using reference", mgr.kernelBuildDir)
-		cmd := exec.Command("git", "clone", "--reference", mgr.kernelBuildDir, mgr.kernelBuildDir, repoDir)
-		if err := osutil.Sandbox(cmd, true, false); err != nil {
-			return fmt.Errorf("failed to sandbox clone: %w", err)
-		}
-		_, err := osutil.Run(time.Hour, cmd)
+		_, err := vcs.SandboxedGit(repoDir, mgr.kernelBuildDir).RunTimeout(time.Hour,
+			"clone", "--reference", mgr.kernelBuildDir, mgr.kernelBuildDir, ".")
 		if err == nil {
 			return nil
 		}
@@ -736,12 +764,14 @@ func (jp *JobProcessor) initJobRepo(mgr *Manager, repoDir string) error {
 	return nil
 }
 
-func (jp *JobProcessor) prepareBisectionRepo(mgrcfg *mgrconfig.Config, req *dashapi.JobPollResp) error {
+func (jp *JobProcessor) prepareBisectionRepo(mgrcfg *mgrconfig.Config, req *dashapi.JobPollResp,
+	roDirs []string) error {
 	if req.MergeBaseRepo == "" {
 		// No need to.
 		return nil
 	}
-	repo, err := vcs.NewRepo(mgrcfg.TargetOS, mgrcfg.Type, mgrcfg.KernelSrc)
+	repo, err := vcs.NewRepo(mgrcfg.TargetOS, mgrcfg.Type, mgrcfg.KernelBuildSrc,
+		vcs.OptReadOnlyDirs(roDirs...))
 	if err != nil {
 		return fmt.Errorf("failed to create kernel repo: %w", err)
 	}
@@ -800,6 +830,10 @@ func (jp *JobProcessor) checkoutJobCommit(job *Job, repo vcs.Repo) (*vcs.Commit,
 		}
 	}
 	return kernelCommit, nil
+}
+
+func isValidJobBranch(branch string) bool {
+	return vcs.CheckBranch(branch) || vcs.CheckCommitHash(branch)
 }
 
 func checkoutKernelOrCommit(repo vcs.Repo, url, branch string) (*vcs.Commit, error) {

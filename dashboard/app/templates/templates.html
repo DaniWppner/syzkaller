@@ -8,6 +8,9 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 <a href="{{.}}" title="help" target="_blank" class="info_link">🛈</a>
 {{end}}
 
+{{/* Hidden input that every POST form must include, invoked with the CSRF token string */}}
+{{define "csrf_field"}}<input type="hidden" name="csrf-token" value="{{.}}">{{end}}
+
 {{/* Common page head part, invoked with *uiHeader */}}
 {{define "head"}}
 	{{/* Required meta tags for responsive design on mobile devices */}}
@@ -148,7 +151,7 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 	{{end}}
 </nav>
 	{{if .Message}}
-		<div class="flash-message">{{.Message}}</div>
+		<div class="flash-message">{{.Message}}{{if .MessageLink}} ({{link .MessageLink "details"}}){{end}}</div>
 	{{end}}
 {{end}}
 
@@ -242,7 +245,9 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 			<td class="stat">{{formatRepro $b.HasCRepro $b.HasSyzRepro}}</td>
 			<td class="bisect_status">{{print $b.BisectCause}}</td>
 			<td class="bisect_status">{{print $b.BisectFix}}</td>
-			<td class="stat {{if $b.NumCrashesBad}}bad{{end}}">{{$b.NumCrashes}}</td>
+			<td class="stat {{if $b.NumCrashesBad}}bad{{end}}" sort-value="{{$b.NumCrashes}}"
+				{{- if $b.NumDups}} title="{{$b.DupNumCrashes}} crashes in {{$b.NumDups}} duplicate bugs"{{end -}}
+			>{{$b.NumCrashes}}{{if $b.DupNumCrashes}} (+{{$b.DupNumCrashes}}){{end}}</td>
 			<td class="stat">{{formatLateness $.Now $b.LastTime}}</td>
 			<td class="stat">
 				{{if $b.ExternalLink}}
@@ -385,12 +390,24 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 {{end}}
 {{end}}
 
+{{/* Single bisection commit, invoked with *dashapi.Commit */}}
+{{define "bisect_commit"}}
+		commit {{.Hash}}<br>
+		Author: {{.Author}}<br>
+		Date: {{formatKernelTime .Date}}<br>
+		<br>
+		&nbsp;&nbsp;{{link .Link .Title}}<br>
+{{end}}
+
 {{/* Bisection result, invoked with *uiJob */}}
 {{/* Show bisection results */}}
 {{define "bisect_results"}}
 {{if .}}
 	{{$causeJob := 1}}
 	{{$fixJob := 2}}
+	{{/* AI bisection results don't have a log, they link to the page of the AI job instead */}}
+	{{$log := "bisect log"}}
+	{{if .AIBisection}}{{$log = "AI job"}}{{end}}
 	{{if .ErrorLink}}
 		{{if eq .Type $causeJob}}
 			<b>Cause bisection: failed</b>
@@ -404,44 +421,48 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 		<b>({{link .ErrorLink "error log"}}{{if .LogLink}}, {{link .LogLink "bisect log"}}{{end}})</b><br>
 	{{else if .Commit}}
 		{{if eq .Type $causeJob}}
-			<b>Cause bisection: introduced by</b>
+			<b>{{if .AIBisection}}✨ AI cause{{else}}Cause{{end}} bisection: introduced by</b>
 		{{else if eq .Type $fixJob}}
 			{{if .FixCandidate}}
 				<b>Fix commit to backport</b>
 			{{else}}
-				<b>Fix bisection: fixed by</b>
+				<b>{{if .AIBisection}}✨ AI fix{{else}}Fix{{end}} bisection: fixed by</b>
 			{{end}}
 		{{end}}
-		<b>({{link .LogLink "bisect log"}})</b> <span class="bad">{{print .Flags}}</span>:<br>
+		<b>({{link .LogLink $log}})</b> <span class="bad">{{print .Flags}}</span>:<br>
 		<span class="mono">
 		{{if .FixCandidate}}tree: {{link .KernelLink .KernelAlias}}<br>{{end}}
-		commit {{.Commit.Hash}}<br>
-		Author: {{.Commit.Author}}<br>
-		Date:   {{formatKernelTime .Commit.Date}}<br>
-		<br>
-		&nbsp;&nbsp;{{link .Commit.Link .Commit.Title}}<br>
+		{{template "bisect_commit" .Commit}}
 		</span><br>
 	{{else if .Commits}}
-		{{if eq .Type $causeJob}}
+		{{if .AIBisection}}
+			<b>✨ AI {{if eq .Type $causeJob}}cause{{else}}fix{{end}} bisection: candidate commits (most relevant first)</b>
+		{{else if eq .Type $causeJob}}
 			<b>Cause bisection: the cause commit could be any of</b>
 		{{else if eq .Type $fixJob}}
 			<b>{{if .FixCandidate}}Fix candidate detection{{else}}Fix bisection{{end}}
 			the fix commit could be any of</b>
 			{{end}}
-		<b>({{link .LogLink "bisect log"}}):</b><br>
+		<b>({{link .LogLink $log}}):</b><br>
 		<span class="mono">
-		{{range $com := .Commits}}
-			&nbsp;&nbsp;{{formatTagHash $com.Hash}} {{link $com.Link $com.Title}}<br>
+		{{if .FixCandidate}}tree: {{link .KernelLink .KernelAlias}}<br>{{end}}
+		{{range $i, $com := .Commits}}
+			{{if $i}}<br>{{end}}
+			{{template "bisect_commit" $com}}
 		{{end}}
 		</span>
 	{{else}}
-		{{if eq .Type $causeJob}}
+		{{if and .AIBisection .StillPresent}}
+			<b>✨ AI fix bisection: the issue is still present on the analyzed commit</b>
+		{{else if .AIBisection}}
+			<b>✨ AI {{if eq .Type $causeJob}}cause{{else}}fix{{end}} bisection: inconclusive</b>
+		{{else if eq .Type $causeJob}}
 			<b>Cause bisection: the issue happens on the oldest tested release</b>
 		{{else if eq .Type $fixJob}}
 			<b>{{if .FixCandidate}}Fix candidate detection:{{else}}Fix bisection:{{end}}
 			the issue occurs on the latest tested release</b>
 		{{end}}
-		<b>({{link .LogLink "bisect log"}})</b><br>
+		<b>({{link .LogLink $log}})</b><br>
 	{{end}}
 	{{if .CrashLogLink}}
 		Crash: {{link .CrashReportLink .CrashTitle}} ({{link .CrashLogLink "log"}})<br>
@@ -451,8 +472,25 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 	{{end}}
 
 	{{if not .Reported}}[report pending]<br>{{end}}
-	{{optlink .RestartJobLink "🔄 retry this bisection"}}&nbsp;&nbsp;
-	{{optlink .InvalidateJobLink "❌ mark as invalid"}}
+	{{template "bisect_invalidate_buttons" .}}
+{{end}}
+{{end}}
+
+{{define "bisect_invalidate_buttons"}}
+{{if .InvalidateJobKey}}
+	<form action="/admin" method="POST" class="inline-form">
+		{{template "csrf_field" .CSRFToken}}
+		<input type="hidden" name="action" value="invalidate_bisection">
+		<input type="hidden" name="key" value="{{.InvalidateJobKey}}">
+		<input type="hidden" name="restart" value="1">
+		<button type="submit" class="link-button">🔄 retry this bisection</button>
+	</form>&nbsp;&nbsp;
+	<form action="/admin" method="POST" class="inline-form">
+		{{template "csrf_field" .CSRFToken}}
+		<input type="hidden" name="action" value="invalidate_bisection">
+		<input type="hidden" name="key" value="{{.InvalidateJobKey}}">
+		<button type="submit" class="link-button">❌ mark as invalid</button>
+	</form>
 {{end}}
 {{end}}
 
@@ -570,7 +608,7 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 					{{ if $job.InvalidatedBy }}
 						<br>marked invalid by {{$job.InvalidatedBy}}
 					{{end}}
-					{{if and $.PerBug (or .InvalidateJobLink .RestartJobLink)}}<br>{{optlink .RestartJobLink "🔄 retry this bisection"}}&nbsp;&nbsp;{{optlink .InvalidateJobLink "❌ mark as invalid"}}{{end}}
+					{{if $job.InvalidateJobKey}}<br>{{template "bisect_invalidate_buttons" $job}}{{end}}
 				</td>
 			</tr>
 		{{end}}
@@ -732,6 +770,7 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 			<td>
 				{{if $v.CanIterate}}
 					<form method="POST" style="display:inline;">
+						{{template "csrf_field" $.Header.CSRFToken}}
 						<input type="hidden" name="ai-job-iteration" value="{{$v.ReportingID}}">
 						<button class="button" type="submit">Process Comments</button>
 					</form>
@@ -774,6 +813,7 @@ Use of this source code is governed by Apache 2 LICENSE that can be found in the
 			{{end}}
 			{{if and $.ShowTestOnManager $job.CanTestOnManager}}
 				<form action="/ai_job" method="POST" style="display:inline-block; margin-left: 5px;">
+					{{template "csrf_field" $.Header.CSRFToken}}
 					<input type="hidden" name="id" value="{{$job.ID}}">
 					<input type="hidden" name="action" value="test_repro_c">
 					<input type="submit" value="Test on Manager" class="btn">

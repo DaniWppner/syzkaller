@@ -7,6 +7,7 @@ package fuzzing
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -15,9 +16,11 @@ import (
 	"github.com/google/syzkaller/pkg/aflow/tool/codesearcher"
 	"github.com/google/syzkaller/pkg/aflow/tool/grepper"
 	"github.com/google/syzkaller/pkg/kconfig"
-	"github.com/google/syzkaller/pkg/osutil"
+	"github.com/google/syzkaller/pkg/vcs"
 	"github.com/google/syzkaller/sys/targets"
 )
+
+var validSymbolRe = regexp.MustCompile(`^[a-zA-Z0-9_.]+$`)
 
 func init() {
 	aflow.Register[ai.PatchTriageArgs, ai.PatchTriageResult](
@@ -27,9 +30,8 @@ func init() {
 			Root: aflow.Pipeline(
 				readPatchDiff,
 				&aflow.LLMAgent{
-					Name:     "patch-evaluator",
-					Model:    aflow.CoreModel,
-					TaskType: aflow.FormalReasoningTask,
+					Name:  "patch-evaluator",
+					Model: aflow.CoreModel,
 					Outputs: aflow.ValidatedLLMOutputs[patchEvalOutput](
 						func(ctx *aflow.Context, state ai.PatchTriageArgs, args patchEvalOutput) (patchEvalOutput, error) {
 							if args.Reasoning == "" {
@@ -37,6 +39,11 @@ func init() {
 							}
 							if !args.WorthFuzzing && len(args.FocusSymbols) > 0 {
 								return args, aflow.BadCallError("FocusSymbols must be empty if WorthFuzzing is false")
+							}
+							for _, sym := range args.FocusSymbols {
+								if !validSymbolRe.MatchString(sym) {
+									return args, aflow.BadCallError("invalid symbol name %q", sym)
+								}
 							}
 
 							args.EnableConfigs = normalizeKernelConfigs(args.EnableConfigs)
@@ -56,10 +63,9 @@ func init() {
 				&aflow.If{
 					Condition: "WorthFuzzing",
 					Do: &aflow.LLMAgent{
-						Name:     "kmsan-evaluator",
-						Model:    aflow.CoreModel,
-						TaskType: aflow.FormalReasoningTask,
-						Outputs:  aflow.LLMOutputs[kmsanEvalOutput](),
+						Name:    "kmsan-evaluator",
+						Model:   aflow.CoreModel,
+						Outputs: aflow.LLMOutputs[kmsanEvalOutput](),
 						Tools: aflow.Tools(
 							grepper.Tool,
 							codesearcher.FilesystemTools,
@@ -115,7 +121,7 @@ type readPatchDiffResult struct {
 
 var readPatchDiff = aflow.NewFuncAction("read-patch-diff",
 	func(ctx *aflow.Context, args readPatchDiffArgs) (readPatchDiffResult, error) {
-		patch, err := osutil.RunCmd(time.Minute, args.KernelSrc, "git", "show", "HEAD")
+		patch, err := vcs.SandboxedGit(args.KernelSrc).RunTimeout(time.Minute, "show", "HEAD")
 		if err != nil {
 			return readPatchDiffResult{}, err
 		}

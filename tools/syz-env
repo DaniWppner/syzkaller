@@ -67,12 +67,28 @@ fi
 # If we're running rootless docker, files owned by the host user appear within the
 # container as being owned by root.
 #
-# If we're running regular rootful docker, we need to specify --user, as otherwise
-# processes within the container will create files with the wrong ownership.
+# If we're running regular rootful docker, map the host user to root (uid 0) and
+# the syzkaller sandbox user (uid 2000) in a user namespace so created/modified
+# files in the workspace keep the host user's ownership while sandbox tests can
+# switch between root and the unprivileged syzkaller user.
+#
+# Running bwrap inside the container also requires relaxing default Docker restrictions:
+# - apparmor=unconfined: default profile denies mount(MS_REC|MS_SLAVE) needed by bwrap;
+# - seccomp=unconfined: default profile blocks pivot_root;
+# - systempaths=unconfined: masked submounts on /proc lock it (MNT_LOCKED) and prevent
+#   bwrap from mounting a fresh procfs inside the user namespace.
+DOCKERARGS+=" --cap-add=SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined --security-opt systempaths=unconfined"
 if [ ! "$(docker info -f "{{println .SecurityOptions}}" | grep rootless)" ]; then
-	DOCKERARGS+=" --user $(id -u ${USER}):$(id -g ${USER})"
+	DOCKERARGS+=" --env SYZ_HOST_UID=$(id -u ${USER}) --env SYZ_HOST_GID=$(id -g ${USER})"
 fi
 
+# If the repo is checked out as a git worktree, its .git is a file that points
+# to the main repository .git dir (which lies outside of the repo). Mount it at
+# the same path inside of the container, otherwise git won't work there.
+if [ -f "$SCRIPT_DIR/../.git" ]; then
+	GIT_DIR="$(cd "$SCRIPT_DIR/.." && git rev-parse --path-format=absolute --git-common-dir)"
+	DOCKERARGS+=" --volume $GIT_DIR:$GIT_DIR:z"
+fi
 
 # Build or update docker image
 if [ ! -z "$SYZ_ENV_BUILD" ]; then
@@ -83,7 +99,7 @@ else
 	docker pull -q "$IMAGE_NAME"
 fi
 
-# Run everything as the host user, this is important for created/modified files.
+# Run everything as the host user mapped to root inside the container.
 docker run \
 	--rm \
 	--volume "$SCRIPT_DIR/..:/syzkaller/gopath/src/github.com/google/syzkaller:z" \
@@ -101,4 +117,12 @@ docker run \
 	--env GITHUB_PR_COMMITS \
 	--env CI \
 	${DOCKERARGS[@]} \
-	"$IMAGE_NAME" -c "$COMMAND"
+	"$IMAGE_NAME" -c '
+		if [ -n "$SYZ_HOST_UID" ] && [ "$SYZ_HOST_UID" != "0" ]; then
+			exec unshare --user --keep-caps \
+				--map-users=0:"$SYZ_HOST_UID":1 --map-users=2000:2000:1 \
+				--map-groups=0:"$SYZ_HOST_GID":1 --map-groups=2000:2000:1 \
+				setpriv --reuid=0 --regid=0 --clear-groups bash -c "$1"
+		fi
+		exec bash -c "$1"
+	' -- "$COMMAND"

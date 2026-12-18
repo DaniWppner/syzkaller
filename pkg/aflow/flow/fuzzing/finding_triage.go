@@ -14,7 +14,7 @@ import (
 	"github.com/google/syzkaller/pkg/aflow/tool/codesearcher"
 	"github.com/google/syzkaller/pkg/aflow/tool/gitlog"
 	"github.com/google/syzkaller/pkg/aflow/tool/grepper"
-	"github.com/google/syzkaller/pkg/osutil"
+	"github.com/google/syzkaller/pkg/vcs"
 )
 
 func init() {
@@ -25,9 +25,8 @@ func init() {
 			Root: aflow.Pipeline(
 				prepareFindingOverview,
 				&aflow.LLMAgent{
-					Name:     "finding-triage-evaluator",
-					Model:    aflow.CoreModel,
-					TaskType: aflow.FormalReasoningTask,
+					Name:  "finding-triage-evaluator",
+					Model: aflow.CoreModel,
 					Outputs: aflow.ValidatedLLMOutputs[ai.FindingTriageResult](
 						func(ctx *aflow.Context, state ai.FindingTriageArgs,
 							args ai.FindingTriageResult) (ai.FindingTriageResult, error) {
@@ -76,12 +75,7 @@ var prepareFindingOverview = aflow.NewFuncAction("prepare-finding-overview",
 			return res, errors.New("KernelSrc must not be empty")
 		}
 
-		cmd := osutil.Command("git", "show", "--stat", "--format=", "HEAD")
-		cmd.Dir = args.KernelSrc
-		if err := osutil.Sandbox(cmd, true, true); err != nil {
-			return res, err
-		}
-		out, err := osutil.Run(time.Minute, cmd)
+		out, err := vcs.SandboxedGit(args.KernelSrc).RunTimeout(time.Minute, "show", "--stat", "--format=", "HEAD")
 		if err != nil {
 			return res, fmt.Errorf("git show --stat failed: %w", err)
 		}

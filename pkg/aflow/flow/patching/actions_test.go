@@ -10,8 +10,9 @@ import (
 
 	"github.com/google/syzkaller/pkg/aflow"
 	"github.com/google/syzkaller/pkg/aflow/ai"
+	"github.com/google/syzkaller/pkg/build"
 	"github.com/google/syzkaller/pkg/osutil"
-	"github.com/google/syzkaller/pkg/vcs"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -21,11 +22,8 @@ func TestRecentCommits(t *testing.T) {
 	if os.Getenv("CI") != "" {
 		t.Skip("skipping on CI because of shallow git checkout")
 	}
-	dir := t.TempDir()
-	require.NoError(t, osutil.MkdirAll(filepath.Join(dir, "repo")))
-	require.NoError(t, os.Symlink(osutil.Abs(filepath.FromSlash("../../../..")),
-		filepath.Join(dir, "repo", "linux")))
-	aflow.TestAction(t, getRecentCommits, dir, recentCommitsArgs{
+	aflow.TestAction(t, getRecentCommits, "", recentCommitsArgs{
+		KernelSrc:    osutil.Abs(filepath.FromSlash("../../../..")),
 		KernelCommit: "e01a0ca6c12c9851ea7090f13879255ef82291e7",
 		PatchDiff: `
 diff --git a/dashboard/app/ai.go b/dashboard/app/ai.go
@@ -44,6 +42,13 @@ index fa7d082e6..74ec57b49 100644
 -// Copyright 2025 syzkaller project authors. All rights reserved.
 +// Copyright 2026 syzkaller project authors. All rights reserved.
  // Use of this source code is governed by Apache 2 LICENSE that can be found in the LICENSE file.
+diff --git a/dashboard/app/brand_new_file.go b/dashboard/app/brand_new_file.go
+new file mode 100644
+index 000000000..1d7401e61
+--- /dev/null
++++ b/dashboard/app/brand_new_file.go
+@@ -0,0 +1 @@
++// Copyright 2026 syzkaller project authors. All rights reserved.
 `,
 	}, recentCommitsResult{RecentCommits: `dashboard: run patching ai jobs on custom base commits
 dashboard/app: upload AI-generated patches to gerrit
@@ -66,37 +71,42 @@ syz-cluster: rewrite fuzz config generation
 }
 
 func TestMaintainers(t *testing.T) {
-	dir := t.TempDir()
-	repoDir := filepath.Join(dir, "repo", "linux")
-	repo := vcs.MakeTestRepo(t, repoDir)
-	require.NoError(t, osutil.MkdirAll(filepath.Join(repoDir, "scripts")))
+	osutil.RequireSandbox(t)
+	dir := osutil.SandboxTempDir(t)
+	secret := filepath.Join(dir, "secret")
+	require.NoError(t, os.WriteFile(secret, []byte("secret"), 0600))
+	t.Setenv("SYZ_TEST_FORBIDDEN", secret)
 
-	// Write a fake get_maintainer.pl.
-	scriptContent := `#!/bin/sh
-echo "Maintainer 1 <m1@example.com> (maintainer:SUBSYSTEM)"
-echo "Fixes Author <fixes@example.com> (reviewer:SUBSYSTEM)"
-`
-	require.NoError(t, osutil.MkdirAll(filepath.Join(repoDir, "scripts")))
-	repo.CommitChangeset("init", vcs.FileContent{
-		File:    "scripts/get_maintainer.pl",
-		Content: scriptContent,
-	})
-	repo.Git("update-index", "--chmod=+x", "scripts/get_maintainer.pl")
-	commit := repo.CommitChangeset("make executable")
-
-	aflow.TestAction(t, getMaintainers, dir, maintainersArgs{
-		KernelCommit: commit.Hash,
-		PatchDiff:    "fake patch diff",
+	repo, _ := build.MakeTestKernelRepo(t, filepath.Join(dir, "repo"))
+	args := maintainersArgs{
+		KernelSrc: repo.Dir,
+		PatchDiff: "fake patch diff",
 		Fixes: ai.FixesTag{
 			Hash:        "123456789",
 			Title:       "some fix",
 			AuthorName:  "Fixes Author",
 			AuthorEmail: "fixes@example.com",
 		},
-	}, maintainersResult{
+	}
+	aflow.TestAction(t, getMaintainers, "", args, maintainersResult{
 		Recipients: []ai.Recipient{
+			{Name: "Foo Maintainer", Email: "foo@kernel.org", To: true},
 			{Name: "Fixes Author", Email: "fixes@example.com", To: true},
-			{Name: "Maintainer 1", Email: "m1@example.com", To: true},
 		},
 	}, "")
+
+	t.Run("disabled", func(t *testing.T) {
+		t.Setenv("SYZ_DISABLE_SANDBOXING", "yes")
+		_, err := maintainers(aflow.NewTestContext(t), args)
+		require.Error(t, err)
+		for _, msg := range []string{
+			"user is root, want syzkaller",
+			"able to read " + secret,
+			"able to write " + secret,
+			"able to write to " + dir,
+			"able to connect to local TCP port",
+		} {
+			assert.Contains(t, osutil.VerboseMessage(err), msg)
+		}
+	})
 }

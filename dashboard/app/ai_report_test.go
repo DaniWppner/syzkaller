@@ -15,10 +15,12 @@ import (
 
 	"cloud.google.com/go/spanner"
 	"google.golang.org/appengine/v2"
+	aemail "google.golang.org/appengine/v2/mail"
 
 	"github.com/google/syzkaller/dashboard/app/aidb"
 	"github.com/google/syzkaller/dashboard/dashapi"
 	"github.com/google/syzkaller/pkg/aflow/ai"
+	"github.com/google/syzkaller/pkg/email"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/appengine/v2/memcache"
@@ -357,6 +359,8 @@ func TestAINoParallelReports(t *testing.T) {
 	c.SetAIConfig("ains", aiCfg)
 
 	extID, jobID1 := c.setupAIPatchJob(t)
+	// The second job can be queued only after the first one is started.
+	require.Equal(t, jobID1, c.pollAIWorkflow(t, ai.WorkflowPatching).ID)
 	jobID2 := c.createAIJob(extID, string(ai.WorkflowPatching), "")
 
 	c.finishAIPatchJob(t, jobID1, map[string]any{
@@ -656,6 +660,20 @@ func TestAIPatchIterationSuccess(t *testing.T) {
 	// 4. Advance time to pass debounce (30 mins).
 	c.advanceTime(31 * time.Minute)
 
+	// Comments are not addressed automatically in decommissioned namespaces.
+	transformContext := c.transformContext
+	c.transformContext = func(ctx context.Context) context.Context {
+		ctx = transformContext(ctx)
+		return contextWithConfig(ctx, replaceNamespaceConfig(ctx, "ains", func(cfg *Config) *Config {
+			ret := *cfg
+			ret.Decommissioned = true
+			return &ret
+		}))
+	}
+	resp = c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
+	require.Empty(t, resp.ID)
+	c.transformContext = transformContext
+
 	// 5. Poll again should return the job.
 	resp = c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
 	require.NotEmpty(t, resp.ID)
@@ -772,13 +790,7 @@ func TestAIUpstreamAuthorDeduplication(t *testing.T) {
 	})
 
 	_, jobID := c.setupAIPatchJob(t)
-
-	_, err := c.agentClient.AIJobPoll(&dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows:    []dashapi.AIWorkflow{{Type: ai.WorkflowPatching, Name: "patching"}},
-	})
-	require.NoError(t, err)
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
 
 	c.finishAIPatchJob(t, jobID, map[string]any{
 		"Fixes": map[string]any{
@@ -790,17 +802,10 @@ func TestAIUpstreamAuthorDeduplication(t *testing.T) {
 		},
 	})
 
-	pollResp, err := c.globalClient.AIPollReport(&dashapi.PollExternalReportReq{Source: "lore"})
-	require.NoError(t, err)
+	pollResp := c.pollAndConfirmReport(t, "lore", "moderation-msg-id")
 	require.Equal(t, []string{"moderation@test.com", "\"Upstreamer\" <upstreamer@example.com>"}, pollResp.Result.To)
 
-	err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
-		ReportID:       pollResp.Result.ID,
-		PublishedExtID: "moderation-msg-id",
-	})
-	require.NoError(t, err)
-
-	_, err = c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+	_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
 		Source:       dashapi.AIJobSourceLore,
 		RootExtID:    "moderation-msg-id",
 		MessageExtID: "<upstream-cmd>",
@@ -984,18 +989,10 @@ func TestAIPatchIterationBackoff(t *testing.T) {
 		"KernelBranch":     "exact-branch",
 	})
 
-	reportings, err := aidb.LoadJobReportings(c.ctx, jobID)
-	require.NoError(t, err)
-	reporting := reportings[0]
-
-	err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
-		ReportID:       reporting.ID,
-		PublishedExtID: "<msg-1>",
-	})
-	require.NoError(t, err)
+	c.pollAndConfirmReport(t, "lore", "<msg-1>")
 
 	// 2. Simulate a comment arriving on the thread.
-	_, err = c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+	_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
 		Source:       dashapi.AIJobSourceLore,
 		RootExtID:    "<msg-1>",
 		MessageExtID: "<comment-1>",
@@ -1072,18 +1069,10 @@ func TestAIPatchIterationAutoTriggerDisabled(t *testing.T) {
 		"PatchDiff":        "diff1",
 	})
 
-	reportings, err := aidb.LoadJobReportings(c.ctx, jobID)
-	require.NoError(t, err)
-	reporting := reportings[0]
-
-	err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
-		ReportID:       reporting.ID,
-		PublishedExtID: "<msg-1>",
-	})
-	require.NoError(t, err)
+	c.pollAndConfirmReport(t, "lore", "<msg-1>")
 
 	// 2. Simulate comment arrival.
-	_, err = c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+	_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
 		Source:       dashapi.AIJobSourceLore,
 		RootExtID:    "<msg-1>",
 		MessageExtID: "<comment-1>",
@@ -1096,15 +1085,7 @@ func TestAIPatchIterationAutoTriggerDisabled(t *testing.T) {
 	c.advanceTime(31 * time.Minute)
 
 	// 4. Poll for iteration jobs. It should NOT return a job because AddressComments is false.
-	pollReq := &dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows: []dashapi.AIWorkflow{
-			{Type: ai.WorkflowPatchIteration, Name: "patch-iteration"},
-		},
-	}
-	resp, err := c.agentClient.AIJobPoll(pollReq)
-	require.NoError(t, err)
+	resp := c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
 	require.Equal(t, "", resp.ID)
 }
 
@@ -1123,14 +1104,7 @@ func TestAIPatchIterationStaleThread(t *testing.T) {
 
 	// 1. Setup bug and V1 patching job.
 	extID, jobID1 := c.setupAIPatchJob(t)
-
-	// Poll to mark job1 as started.
-	_, err := c.agentClient.AIJobPoll(&dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows:    []dashapi.AIWorkflow{{Type: ai.WorkflowPatching, Name: "patching"}},
-	})
-	require.NoError(t, err)
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
 
 	// Complete V1 job.
 	c.finishAIPatchJob(t, jobID1, map[string]any{
@@ -1138,18 +1112,10 @@ func TestAIPatchIterationStaleThread(t *testing.T) {
 		"PatchDiff":        "diff1",
 	})
 
-	reportings, err := aidb.LoadJobReportings(c.ctx, jobID1)
-	require.NoError(t, err)
-	reporting1 := reportings[0]
-
-	err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
-		ReportID:       reporting1.ID,
-		PublishedExtID: "<msg-1>",
-	})
-	require.NoError(t, err)
+	c.pollAndConfirmReport(t, "lore", "<msg-1>")
 
 	// 2. Simulate a comment arriving on the V1 thread.
-	_, err = c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+	_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
 		Source:       dashapi.AIJobSourceLore,
 		RootExtID:    "<msg-1>",
 		MessageExtID: "<comment-1>",
@@ -1160,14 +1126,7 @@ func TestAIPatchIterationStaleThread(t *testing.T) {
 
 	// 3. Now create a V2 patching job using helper.
 	jobID2 := c.createAIJob(extID, "patching", "")
-
-	// Poll to mark job2 as started.
-	_, err = c.agentClient.AIJobPoll(&dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows:    []dashapi.AIWorkflow{{Type: ai.WorkflowPatching, Name: "patching"}},
-	})
-	require.NoError(t, err)
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
 
 	c.advanceTime(1 * time.Second) // Ensure later CreatedAt.
 
@@ -1180,18 +1139,9 @@ func TestAIPatchIterationStaleThread(t *testing.T) {
 	// Advance time past debounce.
 	c.advanceTime(31 * time.Minute)
 
-	pollReq := &dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows: []dashapi.AIWorkflow{
-			{Type: ai.WorkflowPatchIteration, Name: "patch-iteration"},
-		},
-	}
-
 	// 4. Poll for iteration jobs.
 	// Should NOT get a job for V1 comments because a newer reporting (V2) exists.
-	resp, err := c.agentClient.AIJobPoll(pollReq)
-	require.NoError(t, err)
+	resp := c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
 	require.Equal(t, "", resp.ID)
 }
 
@@ -1214,30 +1164,12 @@ func TestAIPatchIterationReplySuccess(t *testing.T) {
 
 	// 1. Setup bug and job.
 	_, jobID := c.setupAIPatchJob(t)
-
-	// Poll to mark the job as started.
-	_, err := c.agentClient.AIJobPoll(&dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows:    []dashapi.AIWorkflow{{Type: ai.WorkflowPatching, Name: "patching"}},
-	})
-	require.NoError(t, err)
-
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
 	c.finishAIPatchJob(t, jobID, nil)
-
-	reportings, err := aidb.LoadJobReportings(c.ctx, jobID)
-	require.NoError(t, err)
-	require.Len(t, reportings, 1)
-	reporting := reportings[0]
-
-	err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
-		ReportID:       reporting.ID,
-		PublishedExtID: "<message-id-1>",
-	})
-	require.NoError(t, err)
+	c.pollAndConfirmReport(t, "lore", "<message-id-1>")
 
 	// 2. Simulate comment arrival.
-	_, err = c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+	_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
 		Source:       dashapi.AIJobSourceLore,
 		RootExtID:    "<message-id-1>",
 		MessageExtID: "<comment-id-1>",
@@ -1250,15 +1182,7 @@ func TestAIPatchIterationReplySuccess(t *testing.T) {
 	c.advanceTime(31 * time.Minute)
 
 	// 4. Poll should return the job.
-	pollReq := &dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows: []dashapi.AIWorkflow{
-			{Type: ai.WorkflowPatchIteration, Name: "patch-iteration"},
-		},
-	}
-	resp, err := c.agentClient.AIJobPoll(pollReq)
-	require.NoError(t, err)
+	resp := c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
 	require.NotEmpty(t, resp.ID)
 	require.Equal(t, true, resp.Args["ReplyToComments"])
 
@@ -1284,11 +1208,8 @@ func TestAIPatchIterationReplySuccess(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// 6. Verify AIPollReport returns the reply.
-	pollRepResp, err := c.globalClient.AIPollReport(&dashapi.PollExternalReportReq{Source: dashapi.AIJobSourceLore})
-	require.NoError(t, err)
-	require.NotNil(t, pollRepResp.Result)
-
+	// 6. Verify AIPollReport returns the reply and confirm it.
+	pollRepResp := c.pollAndConfirmReport(t, dashapi.AIJobSourceLore, "<reply-message-id-1>")
 	gotResult := pollRepResp.Result
 	wantResult := &dashapi.ReportPollResult{
 		ID:              gotResult.ID,
@@ -1301,13 +1222,6 @@ func TestAIPatchIterationReplySuccess(t *testing.T) {
 		ThreadSubject: "Re: [PATCH RFC] Test Subject",
 	}
 	require.Equal(t, wantResult, gotResult)
-
-	// Confirm the reply-only report so it has a PublishedExtID in the database.
-	err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
-		ReportID:       gotResult.ID,
-		PublishedExtID: "<reply-message-id-1>",
-	})
-	require.NoError(t, err)
 
 	// Verify that upstreaming this reply-only job is rejected.
 	// By using its specific PublishedExtID as the RootExtID, we force
@@ -1327,8 +1241,7 @@ func TestAIPatchIterationReplySuccess(t *testing.T) {
 	c.advanceTime(31 * time.Minute)
 
 	// 8. Poll should return a NEW job for the second comment.
-	resp2, err := c.agentClient.AIJobPoll(pollReq)
-	require.NoError(t, err)
+	resp2 := c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
 	require.NotEmpty(t, resp2.ID)
 	require.NotEqual(t, resp.ID, resp2.ID) // Must be a new job.
 }
@@ -1352,30 +1265,12 @@ func TestAIPatchIterationReplyDisabled(t *testing.T) {
 
 	// 1. Setup bug and job.
 	_, jobID := c.setupAIPatchJob(t)
-
-	// Poll to mark the job as started.
-	_, err := c.agentClient.AIJobPoll(&dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows:    []dashapi.AIWorkflow{{Type: ai.WorkflowPatching, Name: "patching"}},
-	})
-	require.NoError(t, err)
-
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
 	c.finishAIPatchJob(t, jobID, nil)
-
-	reportings, err := aidb.LoadJobReportings(c.ctx, jobID)
-	require.NoError(t, err)
-	require.Len(t, reportings, 1)
-	reporting := reportings[0]
-
-	err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
-		ReportID:       reporting.ID,
-		PublishedExtID: "<message-id-1>",
-	})
-	require.NoError(t, err)
+	c.pollAndConfirmReport(t, "lore", "<message-id-1>")
 
 	// 2. Simulate comment arrival.
-	_, err = c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+	_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
 		Source:       dashapi.AIJobSourceLore,
 		RootExtID:    "<message-id-1>",
 		MessageExtID: "<comment-id-1>",
@@ -1388,15 +1283,7 @@ func TestAIPatchIterationReplyDisabled(t *testing.T) {
 	c.advanceTime(31 * time.Minute)
 
 	// 4. Poll should return the job.
-	pollReq := &dashapi.AIJobPollReq{
-		AgentName:    "test-agent",
-		CodeRevision: "test-rev",
-		Workflows: []dashapi.AIWorkflow{
-			{Type: ai.WorkflowPatchIteration, Name: "patch-iteration"},
-		},
-	}
-	resp, err := c.agentClient.AIJobPoll(pollReq)
-	require.NoError(t, err)
+	resp := c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
 	require.NotEmpty(t, resp.ID)
 	require.Equal(t, false, resp.Args["ReplyToComments"])
 
@@ -1461,7 +1348,9 @@ func TestAIAssessmentNoReport(t *testing.T) {
 		Stages: []AIPatchStageConfig{
 			{Name: "public", ServingIntegration: "lore", MailingList: "public@test.com"},
 		},
-		SecurityPrio: func(*Bug, ai.AssessmentSecurityOutputs) BugPrio { return "" },
+		SecurityAssessment: func(*Bug, ai.AssessmentSecurityOutputs) SecurityAssessmentLabels {
+			return SecurityAssessmentLabels{}
+		},
 	})
 
 	build := testBuild(1)
@@ -1469,19 +1358,13 @@ func TestAIAssessmentNoReport(t *testing.T) {
 	crash := testCrash(build, 1)
 	crash.Title = "WARNING: any type of bug"
 	c.aiClient.ReportCrash(crash)
-	extID := c.aiClient.pollEmailExtID()
-	// Register the workflow first.
-	c.pollAIWorkflow(t, ai.WorkflowAssessmentSecurity)
+	c.aiClient.pollEmailBug()
 
-	// Manually create the job since it's not automatically created for generic bugs.
-	jobID := c.createAIJob(extID, string(ai.WorkflowAssessmentSecurity), "")
-
-	// Poll again to pick up the job and assign it to the agent.
-	pollResp2 := c.pollAIWorkflow(t, ai.WorkflowAssessmentSecurity)
-	require.Equal(t, jobID, pollResp2.ID)
+	pollResp := c.pollAIWorkflow(t, ai.WorkflowAssessmentSecurity)
+	require.NotEmpty(t, pollResp.ID)
 
 	err := c.agentClient.AIJobDone(&dashapi.AIJobDoneReq{
-		ID: jobID,
+		ID: pollResp.ID,
 		Results: map[string]any{
 			"Explanation": "Test",
 			"Exploitable": false,
@@ -1492,7 +1375,7 @@ func TestAIAssessmentNoReport(t *testing.T) {
 	values := url.Values{}
 	values.Set("action", "set_correctness")
 	values.Set("correct", aiCorrectnessCorrect)
-	_, err = c.POSTForm(fmt.Sprintf("/ai_job?id=%v", jobID), values)
+	_, err = c.POSTForm(fmt.Sprintf("/ai_job?id=%v", pollResp.ID), values)
 	require.NoError(t, err)
 
 	c.assertNoPendingReport(t, "lore")
@@ -1510,24 +1393,12 @@ func TestAIPatchIterationEmptyResult(t *testing.T) {
 
 	// 1. Setup bug and job.
 	_, jobID := c.setupAIPatchJob(t)
-
 	c.pollAIWorkflow(t, ai.WorkflowPatching)
-
 	c.finishAIPatchJob(t, jobID, nil)
-
-	reportings, err := aidb.LoadJobReportings(c.ctx, jobID)
-	require.NoError(t, err)
-	require.Len(t, reportings, 1)
-	reporting := reportings[0]
-
-	err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
-		ReportID:       reporting.ID,
-		PublishedExtID: "<message-id-1>",
-	})
-	require.NoError(t, err)
+	c.pollAndConfirmReport(t, "lore", "<message-id-1>")
 
 	// 2. Simulate comment arrival.
-	_, err = c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+	_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
 		Source:       dashapi.AIJobSourceLore,
 		RootExtID:    "<message-id-1>",
 		MessageExtID: "<comment-id-1>",
@@ -1832,4 +1703,535 @@ func TestUpstreamCommandWithCommaInName(t *testing.T) {
 	pollResp = c.pollAndConfirmReport(t, "lore", "msg-id-123")
 	require.Contains(t, pollResp.Result.Patch.Authors, `First, Second <user@email.com>`)
 	require.Contains(t, pollResp.Result.To, `"First, Second" <user@email.com>`)
+}
+
+func TestAIPatchIterationPatchAndReplies(t *testing.T) {
+	c := NewSpannerCtx(t)
+	defer c.Close()
+
+	c.SetAIConfig("ains", &AIConfig{
+		Stages: []AIPatchStageConfig{
+			{
+				Name:               "moderation",
+				ServingIntegration: "lore",
+				MailingList:        "moderation@test.com",
+				AddressComments:    true,
+				ReplyToComments:    true,
+			},
+			{Name: "public", ServingIntegration: "lore", MailingList: "public@test.com"},
+		},
+	})
+
+	_, jobID := c.setupAIPatchJob(t)
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
+	c.finishAIPatchJob(t, jobID, nil)
+	c.pollAndConfirmReport(t, "lore", "<message-id-1>")
+
+	for _, comment := range []struct {
+		id, author, subject, body string
+	}{
+		{"<comment-id-1>", "rev1@email.com", "Re: [PATCH RFC] Subj 1", "Why mutex?"},
+		{"<comment-id-2>", "rev2@email.com", "Re: [PATCH RFC] Subj 2", "Please fix typo and explain X."},
+	} {
+		_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+			Source:       dashapi.AIJobSourceLore,
+			RootExtID:    "<message-id-1>",
+			MessageExtID: comment.id,
+			Author:       comment.author,
+			Comment:      &dashapi.CommentCommand{Subject: comment.subject, Body: comment.body},
+		})
+		require.NoError(t, err)
+	}
+
+	c.advanceTime(31 * time.Minute)
+	iterJob := c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
+	require.NotEmpty(t, iterJob.ID)
+
+	// Complete the iteration job with BOTH a V2 patch and replies to both comments.
+	c.finishAIPatchJob(t, iterJob.ID, map[string]any{
+		"PatchDescription": "V2 Subject\n\nV2 Body",
+		"PatchDiff":        "diff v2",
+		"NewChangeLog":     "- Fixed typo.",
+		"Replies": []map[string]any{
+			{"ReplyTo": "<comment-id-1>", "Text": "Mutex is needed because it sleeps."},
+			{"ReplyTo": "<comment-id-2>", "Text": "X handles the edge case."},
+		},
+	})
+
+	var patchReport *dashapi.ReportPollResult
+	replyReports := make(map[string]*dashapi.ReportPollResult)
+	for range 3 {
+		pollResp, err := c.globalClient.AIPollReport(&dashapi.PollExternalReportReq{Source: dashapi.AIJobSourceLore})
+		require.NoError(t, err)
+		require.NotNil(t, pollResp.Result)
+		res := pollResp.Result
+		var extID string
+		if res.Patch != nil {
+			patchReport = res
+			extID = "<message-id-v2>"
+		} else {
+			require.Len(t, res.Replies, 1)
+			replyTo := res.Replies[0].ReplyExtID
+			replyReports[replyTo] = res
+			extID = "<reply-msg-" + replyTo + ">"
+		}
+		err = c.globalClient.AIConfirmReport(&dashapi.ConfirmPublishedReq{
+			ReportID:       res.ID,
+			PublishedExtID: extID,
+		})
+		require.NoError(t, err)
+	}
+	c.assertNoPendingReport(t, dashapi.AIJobSourceLore)
+
+	require.NotNil(t, patchReport)
+	require.True(t, patchReport.CanUpstream)
+	require.Equal(t, 2, patchReport.Patch.Version)
+	require.Equal(t, "diff v2", patchReport.Patch.GitDiff)
+	require.Empty(t, patchReport.Replies)
+
+	require.Len(t, replyReports, 2)
+	require.Equal(t, &dashapi.ReportPollResult{
+		ID:              replyReports["<comment-id-1>"].ID,
+		CanUpstream:     false,
+		AddressComments: true,
+		To:              []string{"moderation@test.com"},
+		Replies: []*dashapi.ReplyResult{
+			{Body: "Mutex is needed because it sleeps.", ReplyExtID: "<comment-id-1>", ReplyAuthor: "rev1@email.com"},
+		},
+		ThreadSubject: "Re: [PATCH RFC] Subj 1",
+	}, replyReports["<comment-id-1>"])
+	require.Equal(t, &dashapi.ReportPollResult{
+		ID:              replyReports["<comment-id-2>"].ID,
+		CanUpstream:     false,
+		AddressComments: true,
+		To:              []string{"moderation@test.com"},
+		Replies: []*dashapi.ReplyResult{
+			{Body: "X handles the edge case.", ReplyExtID: "<comment-id-2>", ReplyAuthor: "rev2@email.com"},
+		},
+		ThreadSubject: "Re: [PATCH RFC] Subj 2",
+	}, replyReports["<comment-id-2>"])
+
+	// Upstreaming a comment reply reporting must be rejected even though the job produced a patch.
+	upstreamReplyResp, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+		Source:       dashapi.AIJobSourceLore,
+		RootExtID:    "<reply-msg-<comment-id-1>>",
+		MessageExtID: "<upstream-reply-cmd>",
+		Author:       "approver@email.com",
+		Upstream:     &dashapi.UpstreamCommand{},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "Cannot upstream a comment reply.", upstreamReplyResp.Error)
+
+	// Verify upstreaming the V2 patch report succeeds.
+	upstreamPatchResp, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+		Source:       dashapi.AIJobSourceLore,
+		RootExtID:    "<message-id-v2>",
+		MessageExtID: "<upstream-patch-cmd>",
+		Author:       "approver@email.com",
+		Upstream:     &dashapi.UpstreamCommand{},
+	})
+	require.NoError(t, err)
+	require.Empty(t, upstreamPatchResp.Error)
+
+	publicPoll := c.pollAndConfirmReport(t, dashapi.AIJobSourceLore, "<public-msg-id>")
+	require.Equal(t, "public@test.com", publicPoll.Result.To[0])
+	require.Equal(t, 1, publicPoll.Result.Patch.Version)
+}
+
+func TestAIPatchIterationCcChanges(t *testing.T) {
+	c := NewSpannerCtx(t)
+	defer c.Close()
+
+	c.SetAIConfig("ains", &AIConfig{
+		Stages: []AIPatchStageConfig{
+			{Name: "moderation", ServingIntegration: "lore", MailingList: "moderation@test.com", AddressComments: true},
+			{
+				Name:               "public",
+				ServingIntegration: "lore",
+				MailingList:        "public@test.com",
+				MergePatchCc:       true,
+				AddressComments:    true,
+				ReplyToComments:    true,
+			},
+		},
+	})
+
+	extID, jobID := c.setupAIPatchJob(t)
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
+	c.finishAIPatchJob(t, jobID, map[string]any{"Recipients": []ai.Recipient{
+		{Email: "m1@kernel.org", To: true},
+		{Email: "m2@kernel.org"},
+		{Email: "list@vger.kernel.org"},
+	}})
+	c.pollAndConfirmReport(t, dashapi.AIJobSourceLore, "<message-id-1>")
+
+	// Post a reviewer comment to the thread (cc are the extra addresses on its Cc line).
+	comment := func(rootExtID, extID string, cc []string) {
+		_, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+			Source:       dashapi.AIJobSourceLore,
+			RootExtID:    rootExtID,
+			MessageExtID: extID,
+			Author:       "reviewer@email.com",
+			Cc:           cc,
+			Comment:      &dashapi.CommentCommand{Subject: "Re: [PATCH RFC] Test Subject", Body: "Please Cc/drop X"},
+		})
+		require.NoError(t, err)
+	}
+	// iterationJob is a polled patch iteration job with the arguments checked by the test.
+	type iterationJob struct {
+		ID   string
+		Args struct {
+			BaseRecipients []ai.Recipient
+		}
+	}
+	// pollIteration waits for the comment debounce and returns the next patch iteration job.
+	pollIteration := func() iterationJob {
+		c.advanceTime(31 * time.Minute)
+		resp := c.pollAIWorkflow(t, ai.WorkflowPatchIteration)
+		require.NotEmpty(t, resp.ID)
+		data, err := json.Marshal(resp)
+		require.NoError(t, err)
+		var job iterationJob
+		require.NoError(t, json.Unmarshal(data, &job))
+		return job
+	}
+
+	// The current recipients include the people who joined the discussion (preserving +tags).
+	comment("<message-id-1>", "<comment-1>", []string{"joined+a@email.com", "joined+b@email.com"})
+	iterJob := pollIteration()
+	assert.Equal(t, []ai.Recipient{
+		{Email: "m1@kernel.org", To: true},
+		{Email: "m2@kernel.org"},
+		{Email: "list@vger.kernel.org"},
+		{Email: "joined+a@email.com"},
+		{Email: "joined+b@email.com"},
+	}, iterJob.Args.BaseRecipients)
+
+	// A reply-only job changes the recipients. Own emails (even with +extid) and stage mailing lists
+	// cannot be added, while +tags on regular recipients are preserved and distinguished.
+	syzbotPlusAddr := "syzbot+" + extID + "@" + appengine.AppID(c.ctx) + ".appspotmail.com"
+	c.finishAIPatchJob(t, iterJob.ID, map[string]any{
+		"PatchDescription": "",
+		"PatchDiff":        "",
+		"AddedCc":          []string{"m2+linux@kernel.org", "new@email.com", "moderation@test.com", syzbotPlusAddr},
+		"RemovedCc":        []string{"m2@kernel.org", "joined+a@email.com"},
+	})
+	c.assertNoPendingReport(t, dashapi.AIJobSourceLore)
+
+	// The next iteration sees the changes and generates a new patch version.
+	// get_maintainer.pl reports the removed m2 again, but it must stay removed while m2+linux stays added.
+	comment("<message-id-1>", "<comment-2>", nil)
+	iterJob = pollIteration()
+	assert.Equal(t, []ai.Recipient{
+		{Email: "m1@kernel.org", To: true},
+		{Email: "list@vger.kernel.org"},
+		{Email: "joined+b@email.com"},
+		{Email: "m2+linux@kernel.org"},
+		{Email: "new@email.com"},
+	}, iterJob.Args.BaseRecipients)
+	c.finishAIPatchJob(t, iterJob.ID, map[string]any{
+		"PatchDescription": "V2 Subject\n\nV2 Body",
+		"PatchDiff":        "diff v2",
+		"Recipients": []ai.Recipient{
+			{Email: "m1@kernel.org", To: true},
+			{Email: "m2@kernel.org"},
+			{Email: "list@vger.kernel.org"},
+		},
+		"RemovedCc": []string{"list@vger.kernel.org"},
+	})
+	v2 := c.pollAndConfirmReport(t, dashapi.AIJobSourceLore, "<message-id-v2>")
+	require.NotNil(t, v2.Result.Patch)
+	assert.Equal(t, []string{"<m1@kernel.org>"}, v2.Result.Patch.To)
+	assert.Equal(t, []string{"<m2+linux@kernel.org>", "<new@email.com>"}, v2.Result.Patch.Cc)
+	assert.Equal(t, []string{"moderation@test.com"}, v2.Result.To)
+	assert.Equal(t, []string{"joined+b@email.com"}, v2.Result.Cc)
+
+	// A previously removed recipient is added back alongside its +tag variant.
+	comment("<message-id-v2>", "<comment-3>", nil)
+	iterJob = pollIteration()
+	c.finishAIPatchJob(t, iterJob.ID, map[string]any{
+		"PatchDescription": "",
+		"PatchDiff":        "",
+		"AddedCc":          []string{"m2@kernel.org"},
+	})
+
+	// The changes are preserved on upstreaming, and addresses in both Patch.Cc and ExtraCcList are not duplicated.
+	resp, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+		Source:       dashapi.AIJobSourceLore,
+		RootExtID:    "<message-id-v2>",
+		MessageExtID: "<upstream-cmd>",
+		Author:       "approver@email.com",
+		Cc:           []string{"m2@kernel.org"},
+		Upstream:     &dashapi.UpstreamCommand{},
+	})
+	require.NoError(t, err)
+	require.Empty(t, resp.Error)
+	public := c.pollAndConfirmReport(t, dashapi.AIJobSourceLore, "<public-msg-id>")
+	require.NotNil(t, public.Result.Patch)
+	assert.Equal(t, []string{"approver@email.com", "<m1@kernel.org>"}, public.Result.Patch.To)
+	assert.Equal(t, []string{"<m2@kernel.org>", "<m2+linux@kernel.org>", "<new@email.com>"}, public.Result.Patch.Cc)
+	assert.Equal(t, []string{"public@test.com", "approver@email.com", "<m1@kernel.org>"}, public.Result.To)
+	assert.Equal(t, []string{"<m2@kernel.org>", "<m2+linux@kernel.org>", "<new@email.com>", "joined+b@email.com"},
+		public.Result.Cc)
+
+	// Comment replies on a MergePatchCc stage also include AddedCcList in Cc.
+	comment("<public-msg-id>", "<comment-4>", nil)
+	iterJob = pollIteration()
+	c.finishAIPatchJob(t, iterJob.ID, map[string]any{
+		"PatchDescription": "",
+		"PatchDiff":        "",
+		"AddedCc":          []string{"added@email.com"},
+		"Replies":          []ai.CommentReply{{ReplyTo: "<comment-4>", Text: "Added added@email.com to Cc."}},
+	})
+	reply := c.pollAndConfirmReport(t, dashapi.AIJobSourceLore, "<reply-msg-id>")
+	assert.Equal(t, []string{"public@test.com"}, reply.Result.To)
+	assert.Equal(t, []string{
+		"added@email.com", "m2+linux@kernel.org", "m2@kernel.org", "new@email.com", "joined+b@email.com",
+	}, reply.Result.Cc)
+}
+
+func TestAIReportCommandOwnEmail(t *testing.T) {
+	c := NewSpannerCtx(t)
+	defer c.Close()
+
+	c.SetAIConfig("ains", &AIConfig{
+		Stages: []AIPatchStageConfig{
+			{Name: "moderation", ServingIntegration: "lore", MailingList: "moderation@test.com", AddressComments: true},
+			{Name: "public", ServingIntegration: "lore", MailingList: "public@test.com"},
+		},
+	})
+
+	_, jobID := c.setupAIPatchJob(t)
+	c.finishAIPatchJob(t, jobID, nil)
+	c.pollAndConfirmReport(t, dashapi.AIJobSourceLore, "<root-msg-id>")
+
+	ctx := c.transformContext(c.ctx)
+	for _, tc := range []struct {
+		name string
+		req  *dashapi.SendExternalCommandReq
+	}{
+		{
+			name: "upstream",
+			req: &dashapi.SendExternalCommandReq{
+				Source:       dashapi.AIJobSourceLore,
+				RootExtID:    "<root-msg-id>",
+				MessageExtID: "<own-upstream>",
+				Author:       "syzbot@testapp.appspotmail.com",
+				OwnEmail:     true,
+				Upstream:     &dashapi.UpstreamCommand{},
+			},
+		},
+		{
+			name: "reject",
+			req: &dashapi.SendExternalCommandReq{
+				Source:       dashapi.AIJobSourceLore,
+				RootExtID:    "<root-msg-id>",
+				MessageExtID: "<own-reject>",
+				Author:       "syzbot@testapp.appspotmail.com",
+				OwnEmail:     true,
+				Reject:       &dashapi.RejectCommand{Reason: "reason"},
+			},
+		},
+		{
+			name: "unreject",
+			req: &dashapi.SendExternalCommandReq{
+				Source:       dashapi.AIJobSourceLore,
+				RootExtID:    "<root-msg-id>",
+				MessageExtID: "<own-unreject>",
+				Author:       "syzbot@testapp.appspotmail.com",
+				OwnEmail:     true,
+				Unreject:     &dashapi.UnrejectCommand{},
+			},
+		},
+		{
+			name: "hold",
+			req: &dashapi.SendExternalCommandReq{
+				Source:       dashapi.AIJobSourceLore,
+				RootExtID:    "<root-msg-id>",
+				MessageExtID: "<own-hold>",
+				Author:       "syzbot@testapp.appspotmail.com",
+				OwnEmail:     true,
+				Hold:         &dashapi.HoldCommand{},
+				Comment:      &dashapi.CommentCommand{Body: "text"},
+			},
+		},
+		{
+			name: "unhold",
+			req: &dashapi.SendExternalCommandReq{
+				Source:       dashapi.AIJobSourceLore,
+				RootExtID:    "<root-msg-id>",
+				MessageExtID: "<own-unhold>",
+				Author:       "syzbot@testapp.appspotmail.com",
+				OwnEmail:     true,
+				Unhold:       &dashapi.UnholdCommand{},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := apiAIReportCommand(ctx, tc.req)
+			require.ErrorIs(t, err, ErrClientBadRequest)
+		})
+	}
+
+	// Comments from own emails remain allowed and are marked as already processed.
+	resp, err := c.globalClient.AIReportCommand(&dashapi.SendExternalCommandReq{
+		Source:       dashapi.AIJobSourceLore,
+		RootExtID:    "<root-msg-id>",
+		MessageExtID: "<own-comment>",
+		Author:       "syzbot@testapp.appspotmail.com",
+		OwnEmail:     true,
+		Comment: &dashapi.CommentCommand{
+			Subject: "Re: [PATCH]",
+			Body:    "#syz upstream\n",
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, resp.Error)
+
+	reportings, err := loadJobReportingsWithComments(c.ctx, jobID)
+	require.NoError(t, err)
+	require.Len(t, reportings, 1)
+	require.Len(t, reportings[0].Comments, 1)
+	assert.True(t, reportings[0].Comments[0].OwnEmail)
+	assert.True(t, reportings[0].Comments[0].Processed)
+}
+
+func TestAIPatchNonPublicBug(t *testing.T) {
+	c := NewSpannerCtx(t)
+	defer c.Close()
+
+	report := c.setupNonPublicBug(t, &AIConfig{
+		Stages: []AIPatchStageConfig{
+			{Name: "public", ServingIntegration: "lore", MailingList: "public@test.com"},
+		},
+		AutoPatch: func(*Bug) bool { return true },
+	})
+	_, extID, err := email.RemoveAddrContext(report.Sender)
+	require.NoError(t, err)
+	bug, _, _ := c.loadBug(extID)
+	ctx := c.transformContext(c.ctx)
+
+	// The patches would disclose the bug, so they are generated neither automatically, nor manually.
+	require.Empty(t, c.pollAIWorkflow(t, ai.WorkflowPatching).ID)
+	require.False(t, workflowsForBug(ctx, bug, true)[ai.WorkflowPatching])
+	_, err = aiBugJobCreate(ctx, string(ai.WorkflowPatching), bug, nil)
+	require.ErrorIs(t, err, ErrClientBadRequest)
+
+	// Even if such a job appears, its patch is not published.
+	jobID, err := bugJobCreate(ctx, string(ai.WorkflowPatching), ai.WorkflowPatching, bug, nil)
+	require.NoError(t, err)
+	c.finishAIPatchJob(t, jobID, nil)
+	c.assertNoPendingReport(t, "lore")
+
+	// Once the bug is public, the patch is reported.
+	c.incomingEmail(report.Sender, "#syz upstream\n", EmailOptCC(report.To))
+	publicReport := c.pollEmailBug()
+	require.Equal(t, []string{"test@syzkaller.com"}, publicReport.To)
+	_, publicExtID, err := email.RemoveAddrContext(publicReport.Sender)
+	require.NoError(t, err)
+	resp := c.pollAndConfirmReport(t, "lore", "<public>")
+	assert.Equal(t, []string{"public@test.com"}, resp.Result.To)
+	require.NotNil(t, resp.Result.Patch)
+	assert.Contains(t, resp.Result.Patch.Closes, appURL(c.ctx)+"/bug?extid="+publicExtID)
+
+	// And patching jobs can be created.
+	bug, _, _ = c.loadBug(extID)
+	require.True(t, workflowsForBug(ctx, bug, true)[ai.WorkflowPatching])
+	_, err = aiBugJobCreate(ctx, string(ai.WorkflowPatching), bug, nil)
+	require.NoError(t, err)
+}
+
+func TestAIPatchUnreportedPublicBug(t *testing.T) {
+	c := NewSpannerCtx(t)
+	defer c.Close()
+
+	const ns = "ains"
+	aiCfg := &AIConfig{
+		Stages: []AIPatchStageConfig{
+			{Name: "public", ServingIntegration: "lore", MailingList: "public@test.com"},
+		},
+	}
+	checkAIConfig(ns, aiCfg)
+	c.transformContext = func(ctx context.Context) context.Context {
+		return contextWithConfig(ctx, replaceNamespaceConfig(ctx, ns, func(cfg *Config) *Config {
+			ret := *cfg
+			ret.AI = aiCfg
+			return &ret
+		}))
+	}
+
+	build := testBuild(1)
+	require.NoError(t, c.aiClient.UploadBuild(build))
+	_, err := c.aiClient.ReportCrash(testCrashWithRepro(build, 1))
+	require.NoError(t, err)
+
+	ctx := c.transformContext(c.ctx)
+	bug, _ := c.loadSingleBug()
+	require.NotEmpty(t, bug.Reporting)
+	require.True(t, bug.Reporting[0].Reported.IsZero())
+	extID := bug.Reporting[0].ID
+
+	// The bug has not been reported yet, but its first reporting stage is public.
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
+	jobID, err := aiBugJobCreate(ctx, string(ai.WorkflowPatching), bug, nil)
+	require.NoError(t, err)
+	c.finishAIPatchJob(t, jobID, nil)
+
+	resp := c.pollAndConfirmReport(t, "lore", "<public>")
+	require.NotNil(t, resp.Result.Patch)
+	assert.Contains(t, resp.Result.Patch.Closes, appURL(c.ctx)+"/bug?extid="+extID)
+	wantReportedBy, err := email.AddAddrContext(ownEmail(ctx), extID)
+	require.NoError(t, err)
+	assert.Contains(t, resp.Result.Patch.ReportedBy, wantReportedBy)
+}
+
+func TestAIPatchNonPublicBugUnpublished(t *testing.T) {
+	c := NewSpannerCtx(t)
+	defer c.Close()
+
+	// If the namespace does not publish AI patches, they can be generated for any bug.
+	report := c.setupNonPublicBug(t, &AIConfig{})
+	_, extID, err := email.RemoveAddrContext(report.Sender)
+	require.NoError(t, err)
+	bug, _, _ := c.loadBug(extID)
+	c.pollAIWorkflow(t, ai.WorkflowPatching)
+	_, err = aiBugJobCreate(c.transformContext(c.ctx), string(ai.WorkflowPatching), bug, nil)
+	require.NoError(t, err)
+}
+
+func TestCheckAIConfigAutoPatch(t *testing.T) {
+	require.Panics(t, func() {
+		checkAIConfig("test", &AIConfig{AutoPatch: func(*Bug) bool { return true }})
+	})
+}
+
+// setupNonPublicBug adds a non-public reporting stage in front of the public one, and reports
+// a bug with a reproducer to it. It returns the report of the bug.
+func (ctx *Ctx) setupNonPublicBug(t *testing.T, aiCfg *AIConfig) *aemail.Message {
+	t.Helper()
+	const ns = "ains"
+	checkAIConfig(ns, aiCfg)
+	ctx.transformContext = func(c context.Context) context.Context {
+		return contextWithConfig(c, replaceNamespaceConfig(c, ns, func(cfg *Config) *Config {
+			ret := *cfg
+			ret.AI = aiCfg
+			ret.Reporting = append([]Reporting{{
+				AccessLevel: AccessUser,
+				Name:        "ai-private-reporting",
+				DailyLimit:  1000,
+				Config:      &EmailConfig{Email: "private@syzkaller.com"},
+			}}, cfg.Reporting...)
+			checkNamespaceReporting(ns, &ret)
+			return &ret
+		}))
+	}
+
+	build := testBuild(1)
+	require.NoError(t, ctx.aiClient.UploadBuild(build))
+	_, err := ctx.aiClient.ReportCrash(testCrashWithRepro(build, 1))
+	require.NoError(t, err)
+
+	report := ctx.pollEmailBug()
+	require.Equal(t, []string{"private@syzkaller.com"}, report.To)
+	return report
 }

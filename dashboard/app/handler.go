@@ -28,7 +28,7 @@ import (
 type contextHandler func(ctx context.Context, w http.ResponseWriter, r *http.Request) error
 
 func handlerWrapper(fn contextHandler) http.Handler {
-	return handleContext(handleAuth(fn))
+	return handleContext(handleAuth(handleCSRF(fn)))
 }
 
 func handleContext(fn contextHandler) http.Handler {
@@ -180,8 +180,12 @@ type (
 	ErrRedirect struct{ error }
 )
 
-var ErrClientNotFound = &ErrClient{errors.New("resource not found")}
-var ErrClientBadRequest = &ErrClient{errors.New("bad request")}
+var (
+	ErrClientNotFound         = &ErrClient{errors.New("resource not found")}
+	ErrClientBadRequest       = &ErrClient{errors.New("bad request")}
+	ErrClientForbidden        = &ErrClient{errors.New("forbidden")}
+	ErrClientMethodNotAllowed = &ErrClient{errors.New("method not allowed")}
+)
 
 func (ce *ErrClient) HTTPStatus() int {
 	switch ce {
@@ -189,6 +193,10 @@ func (ce *ErrClient) HTTPStatus() int {
 		return http.StatusNotFound
 	case ErrClientBadRequest:
 		return http.StatusBadRequest
+	case ErrClientForbidden:
+		return http.StatusForbidden
+	case ErrClientMethodNotAllowed:
+		return http.StatusMethodNotAllowed
 	}
 	return http.StatusInternalServerError
 }
@@ -213,8 +221,9 @@ func serveTemplate(w http.ResponseWriter, name string, data any) error {
 
 type uiHeader struct {
 	Admin               bool
-	AI                  bool // Enable UI elements related to AI
-	AIActions           bool // Allow actions related to AI (create/assess jobs)
+	AI                  bool   // Enable UI elements related to AI
+	AIActions           bool   // Allow actions related to AI (create/assess jobs)
+	CSRFToken           string `json:"-"`
 	URLPath             string
 	LoginLink           string
 	AnalyticsTrackingID string
@@ -227,6 +236,7 @@ type uiHeader struct {
 	ShowSubsystems      bool
 	ShowCoverageMenu    bool
 	Message             string // Show message box with this message when the page loads.
+	MessageLink         string // If set, the message box also has a link to this URL.
 }
 
 type uiNamespace struct {
@@ -313,6 +323,9 @@ func commonHeader(ctx context.Context, r *http.Request, w http.ResponseWriter, n
 		h.BugCounts = &cached.Total
 		h.MissingBackports = cached.MissingBackports
 		h.ShowCoverageMenu = cfg.Coverage != nil
+	}
+	if accessLevel >= AccessUser {
+		h.CSRFToken = generateCSRFToken(ctx)
 	}
 	return h, nil
 }

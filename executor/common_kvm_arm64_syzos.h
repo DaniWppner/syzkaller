@@ -62,6 +62,7 @@ struct api_call_memwrite {
 	uint64 len;
 };
 
+// Must match syzos_api_its_send_cmd [packed] in sys/linux/dev_kvm_arm64.txt.
 struct api_call_its_send_cmd {
 	struct api_call_header header;
 	uint8 type;
@@ -71,9 +72,13 @@ struct api_call_its_send_cmd {
 	uint32 eventid;
 	uint32 intid;
 	uint32 cpuid2;
-};
+} __attribute__((packed));
 
 GUEST_CODE static void guest_uexit(uint64 exit_code);
+GUEST_CODE static void guest_fatal(uint64 exit_code) __attribute__((noreturn));
+GUEST_CODE static void guest_memcpy(void* dst, const void* src, size_t size);
+GUEST_CODE static uint64 api_call_min_size(uint64 call_id);
+GUEST_CODE static __always_inline void guest_install_vbar(void);
 GUEST_CODE static void guest_execute_code(uint32* insns, uint64 size);
 GUEST_CODE static void guest_handle_mrs(uint64 reg);
 GUEST_CODE static void guest_handle_msr(uint64 reg, uint64 val);
@@ -90,105 +95,268 @@ typedef enum {
 	UEXIT_END = (uint64)-1,
 	UEXIT_IRQ = (uint64)-2,
 	UEXIT_ASSERT = (uint64)-3,
+	UEXIT_INVALID_MAIN = (uint64)-4,
 } uexit_code;
+
+// Exit code reported for a CPU exception that SYZOS cannot recover from, with the vector index
+// (0-15) in the low byte.
+#define UEXIT_EXCEPTION(vector) (0xe2ec0000ULL | (vector))
+
+// Early assembly entry point that configures and enables the identity-mapped Stage-1 MMU
+// before any C stack accesses occur, preserving x0 (size) and x1 (cpu) for guest_main().
+__attribute__((used))
+GUEST_CODE static void
+guest_start_fn(void)
+{
+#if ARM64_ADDR_PT_BASE != 0xfff00000ULL || ARM64_MAIR_VALUE != 0xff00ULL
+#error "guest_start assumes ARM64_ADDR_PT_BASE == 0xfff00000 and ARM64_MAIR_VALUE == 0xff00"
+#endif
+	asm volatile(
+	    R"(.global guest_start
+	       guest_start:
+	       movz x2, #0xfff0, lsl #16
+	       movz x3, #0xff00
+
+	       // Cap PARange at 5 (48-bit IPA/PA).
+	       mrs x4, id_aa64mmfr0_el1
+	       and x4, x4, #0xf
+	       cmp x4, #5
+	       movz x5, #5
+	       csel x4, x5, x4, hi
+
+	       mrs x5, CurrentEL
+	       tbnz x5, #3, 1f
+
+	       // EL1 regime: T0SZ=25 (39-bit VA), WBWA inner/outer, ISH, 4KB granule, EPD1=1.
+	       msr ttbr0_el1, x2
+	       msr mair_el1, x3
+	       movz x5, #0x3519        // IRGN0=WBWA, ORGN0=WBWA, SH0=ISH, TG0=4KB, T0SZ=25
+	       orr x5, x5, #(1 << 23)  // EPD1 = 1 (disable TTBR1_EL1 walks)
+	       orr x5, x5, x4, lsl #32 // IPS = min(PARange, 48-bit)
+	       msr tcr_el1, x5
+	       isb
+	       tlbi vmalle1
+	       dsb sy
+	       isb
+	       mrs x2, sctlr_el1
+	       bic x2, x2, #(1 << 1)   // A = 0 (allow unaligned Normal RAM accesses)
+	       bic x2, x2, #(1 << 19)  // WXN = 0 (allow RWX ARM64_ADDR_SCRATCH_CODE)
+	       movz x3, #0x1005        // I | C | M
+	       orr x2, x2, x3
+	       msr sctlr_el1, x2
+	       isb
+	       b guest_main
+
+	       1:
+	       // EL2 regime: pick TCR_EL2 layout matching HCR_EL2.E2H (bit 34).
+	       msr ttbr0_el2, x2
+	       msr mair_el2, x3
+	       mrs x5, hcr_el2
+	       tbnz x5, #34, 2f
+
+	       // Non-VHE EL2 (E2H=0): bit 31 & bit 23 RES1, PS at bits [18:16].
+	       movz x5, #0x3519
+	       orr x5, x5, #(1 << 23)
+	       orr x5, x5, #(1 << 31)
+	       orr x5, x5, x4, lsl #16
+	       b 3f
+
+	       2:
+	       // VHE EL2 (E2H=1): same layout as TCR_EL1 with EPD1 (bit 23) and IPS at [34:32].
+	       movz x5, #0x3519
+	       orr x5, x5, #(1 << 23)
+	       orr x5, x5, x4, lsl #32
+
+	       3:
+	       msr tcr_el2, x5
+	       isb
+	       tlbi alle2
+	       dsb sy
+	       isb
+	       mrs x2, sctlr_el2
+	       bic x2, x2, #(1 << 1)   // A = 0
+	       bic x2, x2, #(1 << 19)  // WXN = 0
+	       movz x3, #0x1005        // I | C | M
+	       orr x2, x2, x3
+	       msr sctlr_el2, x2
+	       isb
+	       b guest_main)"
+	    :
+	    :
+	    : "memory");
+}
 
 // Main guest function that performs necessary setup and passes the control to the user-provided
 // payload.
+#ifdef __cplusplus
+extern "C" {
+#endif
 __attribute__((used))
 GUEST_CODE static void
 guest_main(uint64 size, uint64 cpu)
 {
 	uint64 addr = ARM64_ADDR_USER_CODE + cpu * 0x1000;
 
+	// Install the vector table early so synchronous faults and @svc work without @irq_setup.
+	// Interrupts stay masked in DAIF until guest_handle_irq_setup() configures the GIC.
+	guest_install_vbar();
+
 	while (size >= sizeof(struct api_call_header)) {
-		struct api_call_header* cmd = (struct api_call_header*)addr;
-		if (cmd->call >= SYZOS_API_STOP)
-			return;
-		if (cmd->size > size)
-			return;
-		switch (cmd->call) {
-		case SYZOS_API_UEXIT: {
-			struct api_call_uexit* ucmd = (struct api_call_uexit*)cmd;
-			guest_uexit(ucmd->exit_code);
-			break;
+		struct api_call_header hdr;
+		// Previous commands like @code or packed @its_send_cmd may leave addr non-8-byte aligned,
+		// which would trap on Device memory while the MMU is off.
+		guest_memcpy(&hdr, (const void*)addr, sizeof(hdr));
+		volatile uint64 call = hdr.call;
+		// A command must at least hold its header and the fixed arguments of the call: a
+		// zero-sized command would be executed forever, and the handlers would read the
+		// arguments of a truncated one from past its end.
+		// Do not return: the host may resume the vCPU, and there is nowhere to return to.
+		if ((call >= SYZOS_API_STOP) || (hdr.size > size) ||
+		    (hdr.size < api_call_min_size(call)))
+			guest_fatal(UEXIT_INVALID_MAIN);
+		if (call == SYZOS_API_CODE) {
+			struct api_call_code* ccmd = (struct api_call_code*)addr;
+			guest_execute_code(ccmd->insns, hdr.size - sizeof(struct api_call_header));
+			addr += hdr.size;
+			size -= hdr.size;
+			continue;
 		}
-		case SYZOS_API_CODE: {
-			struct api_call_code* ccmd = (struct api_call_code*)cmd;
-			guest_execute_code(ccmd->insns, cmd->size - sizeof(struct api_call_header));
+		union {
+			struct api_call_header header;
+			struct api_call_uexit uexit;
+			struct api_call_1 c1;
+			struct api_call_2 c2;
+			struct api_call_3 c3;
+			struct api_call_smccc smccc;
+			struct api_call_irq_setup irq_setup;
+			struct api_call_memwrite memwrite;
+			struct api_call_its_send_cmd its_send_cmd;
+		} cmd_copy;
+		size_t copy_size = hdr.size < sizeof(cmd_copy) ? hdr.size : sizeof(cmd_copy);
+		guest_memcpy(&cmd_copy, (const void*)addr, copy_size);
+		switch (call) {
+		case SYZOS_API_UEXIT: {
+			guest_uexit(cmd_copy.uexit.exit_code);
 			break;
 		}
 		case SYZOS_API_MRS: {
-			struct api_call_1* ccmd = (struct api_call_1*)cmd;
-			guest_handle_mrs(ccmd->arg);
+			guest_handle_mrs(cmd_copy.c1.arg);
 			break;
 		}
 		case SYZOS_API_MSR: {
-			struct api_call_2* ccmd = (struct api_call_2*)cmd;
-			guest_handle_msr(ccmd->args[0], ccmd->args[1]);
+			guest_handle_msr(cmd_copy.c2.args[0], cmd_copy.c2.args[1]);
 			break;
 		}
 		case SYZOS_API_ERET: {
-			struct api_call_1* ccmd = (struct api_call_1*)cmd;
-			guest_handle_eret(ccmd->arg);
+			guest_handle_eret(cmd_copy.c1.arg);
 			break;
 		}
 		case SYZOS_API_SMC: {
-			guest_handle_smc((struct api_call_smccc*)cmd);
+			guest_handle_smc(&cmd_copy.smccc);
 			break;
 		}
 		case SYZOS_API_HVC: {
-			guest_handle_hvc((struct api_call_smccc*)cmd);
+			guest_handle_hvc(&cmd_copy.smccc);
 			break;
 		}
 		case SYZOS_API_SVC: {
-			guest_handle_svc((struct api_call_smccc*)cmd);
+			guest_handle_svc(&cmd_copy.smccc);
 			break;
 		}
 		case SYZOS_API_IRQ_SETUP: {
-			guest_handle_irq_setup((struct api_call_irq_setup*)cmd);
+			guest_handle_irq_setup(&cmd_copy.irq_setup);
 			break;
 		}
 		case SYZOS_API_MEMWRITE: {
-			guest_handle_memwrite((struct api_call_memwrite*)cmd);
+			guest_handle_memwrite(&cmd_copy.memwrite);
 			break;
 		}
 		case SYZOS_API_ITS_SETUP: {
-			guest_handle_its_setup((struct api_call_3*)cmd);
+			guest_handle_its_setup(&cmd_copy.c3);
 			break;
 		}
 		case SYZOS_API_ITS_SEND_CMD: {
-			guest_handle_its_send_cmd((struct api_call_its_send_cmd*)cmd);
+			guest_handle_its_send_cmd(&cmd_copy.its_send_cmd);
 			break;
 		}
 		}
-		addr += cmd->size;
-		size -= cmd->size;
+		addr += hdr.size;
+		size -= hdr.size;
 	};
 	guest_uexit((uint64)-1);
 }
+#ifdef __cplusplus
+}
+#endif
 
-// Some ARM chips use 128-byte cache lines. Pick 256 to be on the safe side.
+// Return the minimum size of a command: the header plus the fixed-size arguments of the call.
+// This must match the descriptions of the calls in sys/linux/dev_kvm_arm64.txt.
+GUEST_CODE static noinline uint64 api_call_min_size(uint64 call_id)
+{
+	// Prevent the compiler from generating a switch table.
+	volatile uint64 call = call_id;
+	if (call == SYZOS_API_UEXIT)
+		return sizeof(struct api_call_uexit);
+	if (call == SYZOS_API_MSR)
+		return sizeof(struct api_call_2);
+	if ((call == SYZOS_API_SMC) || (call == SYZOS_API_HVC) || (call == SYZOS_API_SVC))
+		return sizeof(struct api_call_smccc);
+	if (call == SYZOS_API_IRQ_SETUP)
+		return sizeof(struct api_call_irq_setup);
+	if (call == SYZOS_API_MEMWRITE)
+		return sizeof(struct api_call_memwrite);
+	if (call == SYZOS_API_ITS_SETUP)
+		return sizeof(struct api_call_3);
+	if (call == SYZOS_API_ITS_SEND_CMD)
+		return sizeof(struct api_call_its_send_cmd);
+	if ((call == SYZOS_API_MRS) || (call == SYZOS_API_ERET))
+		return sizeof(struct api_call_1);
+	// SYZOS_API_CODE has no fixed arguments.
+	return sizeof(struct api_call_header);
+}
+
+// Cap discovered cache line strides at 256 bytes in case CTR_EL0 was overwritten via KVM_SET_ONE_REG.
 #define MAX_CACHE_LINE_SIZE 256
 
 GUEST_CODE static noinline void
 flush_cache_range(void* addr, uint64 size)
 {
+	if (!size)
+		return;
+	uint64 ctr = 0;
+	asm volatile("mrs %0, ctr_el0"
+		     : "=r"(ctr));
+	uint64 dline = 4ULL << ((ctr >> 16) & 0xf);
+	uint64 iline = 4ULL << (ctr & 0xf);
+	if (dline > MAX_CACHE_LINE_SIZE)
+		dline = MAX_CACHE_LINE_SIZE;
+	if (iline > MAX_CACHE_LINE_SIZE)
+		iline = MAX_CACHE_LINE_SIZE;
+
 	uint64 start = (uint64)addr;
 	uint64 end = start + size;
+	if (end < start)
+		end = ~0ULL;
 
 	// For self-modifying code, we must clean the D-cache and invalidate the
 	// I-cache for the memory range that was modified. This is the sequence
 	// mandated by the ARMv8-A architecture.
 
 	// 1. Clean D-cache over the whole range to the Point of Unification.
-	for (uint64 i = start; i < end; i += MAX_CACHE_LINE_SIZE)
+	for (uint64 i = start & ~(dline - 1); i < end; i += dline) {
 		asm volatile("dc cvau, %[addr]" : : [addr] "r"(i) : "memory");
+		if (i > ~0ULL - dline)
+			break;
+	}
 	// 2. Wait for the D-cache clean to complete.
 	asm volatile("dsb sy" : : : "memory");
 
 	// 3. Invalidate I-cache over the whole range.
-	for (uint64 i = start; i < end; i += MAX_CACHE_LINE_SIZE)
+	for (uint64 i = start & ~(iline - 1); i < end; i += iline) {
 		asm volatile("ic ivau, %[addr]" : : [addr] "r"(i) : "memory");
+		if (i > ~0ULL - iline)
+			break;
+	}
 	// 4. Wait for the I-cache invalidate to complete.
 	asm volatile("dsb sy" : : : "memory");
 
@@ -198,6 +366,8 @@ flush_cache_range(void* addr, uint64 size)
 
 GUEST_CODE static noinline void guest_execute_code(uint32* insns, uint64 size)
 {
+	if (!size)
+		return;
 	flush_cache_range(insns, size);
 	volatile void (*fn)() = (volatile void (*)())insns;
 	fn();
@@ -210,6 +380,15 @@ GUEST_CODE static noinline void guest_uexit(uint64 exit_code)
 {
 	volatile uint64* ptr = (volatile uint64*)ARM64_ADDR_UEXIT;
 	*ptr = exit_code;
+}
+
+// Report an unrecoverable error to the host and never return. The host may resume the vCPU after
+// guest_uexit(), so report the same exit code again every time instead of continuing with broken
+// state.
+GUEST_CODE static noinline __attribute__((noreturn)) void guest_fatal(uint64 exit_code)
+{
+	for (;;)
+		guest_uexit(exit_code);
 }
 
 #define MSR_REG_OPCODE 0xd5100000
@@ -246,6 +425,8 @@ guest_handle_mrs(uint64 reg)
 {
 	uint32 mrs = reg_to_mrs(reg);
 	uint32 cpu_id = get_cpu_id();
+	if (cpu_id >= KVM_MAX_VCPU)
+		return;
 	// Make sure CPUs use different cache lines for scratch code.
 	uint32* insn = (uint32*)((uint64)ARM64_ADDR_SCRATCH_CODE + cpu_id * MAX_CACHE_LINE_SIZE);
 	insn[0] = mrs;
@@ -271,6 +452,8 @@ guest_handle_msr(uint64 reg, uint64 val)
 {
 	uint32 msr = reg_to_msr(reg);
 	uint32 cpu_id = get_cpu_id();
+	if (cpu_id >= KVM_MAX_VCPU)
+		return;
 	// Make sure CPUs use different cache lines for scratch code.
 	uint32* insn = (uint32*)((uint64)ARM64_ADDR_SCRATCH_CODE + cpu_id * MAX_CACHE_LINE_SIZE);
 	insn[0] = msr;
@@ -381,6 +564,7 @@ GUEST_CODE static noinline void guest_handle_svc(struct api_call_smccc* cmd)
 #define GICR_CTLR_RWP (1UL << 3)
 
 #define GICR_IGROUPR0 GICD_IGROUPR
+#define GICR_ISENABLER0 GICD_ISENABLER
 #define GICR_ICENABLER0 GICD_ICENABLER
 #define GICR_ICACTIVER0 GICD_ICACTIVER
 #define GICR_IPRIORITYR0 GICD_IPRIORITYR
@@ -391,17 +575,6 @@ GUEST_CODE static noinline void guest_handle_svc(struct api_call_smccc* cmd)
 
 #define GICR_WAKER_ProcessorSleep (1U << 1)
 #define GICR_WAKER_ChildrenAsleep (1U << 2)
-
-// When building with tools/syz-old-env, GCC doesn't recognize the names of ICC registers.
-// Replace them with generic S3_* names until we get a newer toolchain.
-#define ICC_SRE_EL1 "S3_0_C12_C12_5"
-#define ICC_PMR_EL1 "S3_0_C4_C6_0"
-#define ICC_IGRPEN1_EL1 "S3_0_C12_C12_7"
-#define ICC_IAR0_EL1 "S3_0_C12_C8_0"
-#define ICC_IAR1_EL1 "S3_0_C12_C12_0"
-#define ICC_EOIR0_EL1 "S3_0_C12_C8_1"
-#define ICC_EOIR1_EL1 "S3_0_C12_C12_1"
-#define ICC_DIR_EL1 "S3_0_C12_C11_1"
 
 GUEST_CODE static __always_inline void __raw_writel(uint32 val, uint64 addr)
 {
@@ -511,21 +684,21 @@ GUEST_CODE static void gicr_wait_for_rwp(uint32 cpu)
 }
 
 // Set up the distributor part.
-GUEST_CODE static void gicv3_dist_init(int nr_spis)
+GUEST_CODE static void gicv3_dist_init(uint32 nr_spis)
 {
 	// Disable the distributor.
 	writel(0, ARM64_ADDR_GICD_BASE + GICD_CTLR);
 	gicd_wait_for_rwp();
 
 	// Mark all the SPI interrupts as non-secure Group-1. Also, deactivate and disable them.
-	for (int i = 32; i < nr_spis + 32; i += 32) {
-		writel(~0, ARM64_ADDR_GICD_BASE + GICD_IGROUPR + i / 8);
-		writel(~0, ARM64_ADDR_GICD_BASE + GICD_ICACTIVER + i / 8);
-		writel(~0, ARM64_ADDR_GICD_BASE + GICD_ICENABLER + i / 8);
+	for (uint32 i = 32; i < nr_spis + 32; i += 32) {
+		writel(~0U, ARM64_ADDR_GICD_BASE + GICD_IGROUPR + i / 8);
+		writel(~0U, ARM64_ADDR_GICD_BASE + GICD_ICACTIVER + i / 8);
+		writel(~0U, ARM64_ADDR_GICD_BASE + GICD_ICENABLER + i / 8);
 	}
 
 	// Set a default priority for all the SPIs.
-	for (int i = 32; i < nr_spis + 32; i += 4) {
+	for (uint32 i = 32; i < nr_spis + 32; i += 4) {
 		writel(GICD_INT_DEF_PRI_X4,
 		       ARM64_ADDR_GICD_BASE + GICD_IPRIORITYR + i);
 	}
@@ -545,9 +718,9 @@ GUEST_CODE static void gicv3_enable_redist(uint32 cpu)
 	uint32 val = readl(redist_base_cpu + GICR_WAKER);
 
 	val &= ~GICR_WAKER_ProcessorSleep;
-	writel(val, ARM64_ADDR_GICR_BASE + GICR_WAKER);
+	writel(val, redist_base_cpu + GICR_WAKER);
 	// Wait until the processor is 'active'.
-	spin_while_readl(ARM64_ADDR_GICR_BASE + GICR_WAKER, GICR_WAKER_ChildrenAsleep);
+	spin_while_readl(redist_base_cpu + GICR_WAKER, GICR_WAKER_ChildrenAsleep);
 }
 
 GUEST_CODE static void gicv3_cpu_init(uint32 cpu)
@@ -559,9 +732,9 @@ GUEST_CODE static void gicv3_cpu_init(uint32 cpu)
 	gicv3_enable_redist(cpu);
 
 	// Mark all the SGI and PPI interrupts as non-secure Group-1. Also, deactivate and disable them.
-	writel(~0, sgi_base + GICR_IGROUPR0);
-	writel(~0, sgi_base + GICR_ICACTIVER0);
-	writel(~0, sgi_base + GICR_ICENABLER0);
+	writel(~0U, sgi_base + GICR_IGROUPR0);
+	writel(~0U, sgi_base + GICR_ICACTIVER0);
+	writel(~0U, sgi_base + GICR_ICENABLER0);
 
 	// Set a default priority for all the SGIs and PPIs.
 	for (int i = 0; i < 32; i += 4) {
@@ -573,22 +746,22 @@ GUEST_CODE static void gicv3_cpu_init(uint32 cpu)
 
 	// Enable the GIC system register (ICC_*) access.
 	uint64 icc_sre_el1 = 0;
-	asm volatile("mrs %0, " ICC_SRE_EL1
+	asm volatile("mrs %0, icc_sre_el1"
 		     : "=r"(icc_sre_el1));
 	icc_sre_el1 |= ICC_SRE_EL1_SRE;
-	asm volatile("msr " ICC_SRE_EL1 ", %0"
+	asm volatile("msr icc_sre_el1, %0"
 		     :
 		     : "r"(icc_sre_el1));
 
 	// Set a default priority threshold.
 	uint64 value = ICC_PMR_DEF_PRIO;
-	asm volatile("msr " ICC_PMR_EL1 ", %0"
+	asm volatile("msr icc_pmr_el1, %0"
 		     :
 		     : "r"(value));
 
 	// Enable non-secure Group-1 interrupts.
 	value = ICC_IGRPEN1_EL1_ENABLE;
-	asm volatile("msr " ICC_IGRPEN1_EL1 ", %0"
+	asm volatile("msr icc_igrpen1_el1, %0"
 		     :
 		     : "r"(value));
 }
@@ -600,36 +773,51 @@ GUEST_CODE static void gicv3_cpu_init(uint32 cpu)
 // https://developer.arm.com/documentation/ihi0048/b/Programmers--Model/Distributor-register-descriptions/Interrupt-Set-Enable-Registers--GICD-ISENABLERn
 GUEST_CODE static void gicv3_irq_enable(uint32 intid)
 {
-	uint32 cpu = get_cpu_id();
-
-	writel(1 << (intid % 32), ARM64_ADDR_GICD_BASE + GICD_ISENABLER + (intid / 32) * 4);
-	if ((intid >= VGICV3_MIN_SPI) && (intid <= VGICV3_MAX_SPI))
-		gicd_wait_for_rwp();
-	else
+	if (intid < VGICV3_MIN_SPI) {
+		uint32 cpu = get_cpu_id();
+		if (cpu >= KVM_MAX_VCPU)
+			return;
+		writel(1U << intid, sgi_base_cpu(cpu) + GICR_ISENABLER0);
 		gicr_wait_for_rwp(cpu);
+	} else if (intid <= VGICV3_MAX_SPI) {
+		writel(1U << (intid % 32), ARM64_ADDR_GICD_BASE + GICD_ISENABLER + (intid / 32) * 4);
+		gicd_wait_for_rwp();
+	}
+}
+
+GUEST_CODE static __always_inline void guest_install_vbar(void)
+{
+	asm volatile(
+	    "adr x1, guest_vector_table\n"
+	    "mrs x2, CurrentEL\n"
+	    "tbnz x2, #3, 1f\n"
+	    "msr vbar_el1, x1\n"
+	    "b 2f\n"
+	    "1:\n"
+	    "msr vbar_el2, x1\n"
+	    "2:\n"
+	    :
+	    :
+	    : "x1", "x2", "memory");
 }
 
 GUEST_CODE static noinline void guest_handle_irq_setup(struct api_call_irq_setup* cmd)
 {
-	int nr_spis = cmd->nr_spis;
-	if ((nr_spis > VGICV3_MAX_SPI - VGICV3_MIN_SPI) || (nr_spis < 0))
+	uint32 nr_spis = cmd->nr_spis;
+	if (nr_spis > VGICV3_MAX_SPI - VGICV3_MIN_SPI + 1)
 		nr_spis = 32;
-	int nr_cpus = cmd->nr_cpus;
+	uint32 nr_cpus = cmd->nr_cpus;
+	if (nr_cpus > KVM_MAX_VCPU)
+		nr_cpus = KVM_MAX_VCPU;
 
 	gicv3_dist_init(nr_spis);
-	for (int i = 0; i < nr_cpus; i++)
+	for (uint32 i = 0; i < nr_cpus; i++)
 		gicv3_cpu_init(i);
-	for (int i = 0; i < nr_spis; i++)
+	for (uint32 i = 0; i < nr_spis; i++)
 		gicv3_irq_enable(VGICV3_MIN_SPI + i);
 	// Set up the vector table.
-	asm(R"(
-		adr x1, guest_vector_table
-		msr vbar_el1, x1
-		msr daifclr, #0b1111
-	)"
-	    :
-	    :
-	    : "x1");
+	guest_install_vbar();
+	asm volatile("msr daifclr, #0b1111" : : : "memory");
 }
 
 GUEST_CODE static noinline void guest_handle_memwrite(struct api_call_memwrite* cmd)
@@ -661,7 +849,7 @@ GUEST_CODE static noinline void guest_handle_memwrite(struct api_call_memwrite* 
 	}
 }
 
-GUEST_CODE static void guest_prepare_its(int nr_cpus, int nr_devices, int nr_events);
+GUEST_CODE static void guest_prepare_its(uint64 nr_cpus, uint64 nr_devices, uint64 nr_events);
 
 GUEST_CODE static noinline void guest_handle_its_setup(struct api_call_3* cmd)
 {
@@ -708,10 +896,16 @@ one_irq_handler_fn()
 	       # Store x30 and SP (before allocating ex_regs).
 	       stp x30, x1, [sp, #16 * 15] 
 
-	       # ELR_EL1 holds the PC to return to.
+	       # ELR_ELx holds the PC to return to, and SPSR_ELx holds the saved PSTATE.
+	       mrs x1, CurrentEL
+	       tbnz x1, #3, 1f
 	       mrs x1, elr_el1
-	       # SPSR_EL1 is the saved PSTATE.
 	       mrs x2, spsr_el1
+	       b 2f
+	       1:
+	       mrs x1, elr_el2
+	       mrs x2, spsr_el2
+	       2:
 	       # Also store them to ex_regs.
 	       stp x1, x2, [sp, #16 * 16]
 
@@ -719,10 +913,17 @@ one_irq_handler_fn()
 	       mov x0, sp
 	       bl guest_irq_handler
 
-	       # Restore ELR_EL1 and SPSR_EL1.
+	       # Restore ELR_ELx and SPSR_ELx.
 	       ldp x1, x2, [sp, #16 * 16]
+	       mrs x3, CurrentEL
+	       tbnz x3, #3, 3f
 	       msr elr_el1, x1
 	       msr spsr_el1, x2
+	       b 4f
+	       3:
+	       msr elr_el2, x1
+	       msr spsr_el2, x2
+	       4:
 
 	       # Restore the GP registers x0-x30 (ignoring SP).
 	       ldp x30, xzr, [sp, #16 * 15]
@@ -764,9 +965,9 @@ guest_irq_handler(struct ex_regs* regs)
 	// Depending on the particular interrupt's Group (0 or 1), its number will appear in either ICC_IAR0_EL1, or ICC_IAR1_EL1.
 	// The other register will contain a special interrupt number between 1020 and 1023.
 	// Numbers below 1020 are SGIs, PPIs and SPIs, numbers above 1023 are reserved interrupts and LPIs.
-	asm volatile("mrs %0, " ICC_IAR0_EL1
+	asm volatile("mrs %0, icc_iar0_el1"
 		     : "=r"(iar0));
-	asm volatile("mrs %0, " ICC_IAR1_EL1
+	asm volatile("mrs %0, icc_iar1_el1"
 		     : "=r"(iar1));
 	if ((iar0 < 1020) || (iar0 > 1023)) {
 		irq_num = iar0;
@@ -783,31 +984,115 @@ guest_irq_handler(struct ex_regs* regs)
 
 	// Signal End of Interrupt (EOI) by writing back to the EOIR.
 	if (is_group0) {
-		asm volatile("msr " ICC_EOIR0_EL1 ", %0"
+		asm volatile("msr icc_eoir0_el1, %0"
 			     :
 			     : "r"(irq_num));
 	} else {
-		asm volatile("msr " ICC_EOIR1_EL1 ", %0"
+		asm volatile("msr icc_eoir1_el1, %0"
 			     :
 			     : "r"(irq_num));
 	}
 	// Deactivate the interrupt.
-	asm volatile("msr " ICC_DIR_EL1 ", %0"
+	asm volatile("msr icc_dir_el1, %0"
 		     :
 		     : "r"(irq_num));
+}
+
+__attribute__((used, noreturn))
+GUEST_CODE static void
+guest_exception_handler(uint64 vector)
+{
+	guest_fatal(UEXIT_EXCEPTION(vector));
 }
 #ifdef __cplusplus
 }
 #endif
+
+// Placeholder function to declare one_exception_handler() inside the assembly blob.
+__attribute__((used))
+GUEST_CODE static void
+one_exception_handler_fn()
+{
+#if ARM64_ADDR_EL1_STACK_BOTTOM != 0xffff1000ULL || ARM64_ADDR_EL2_STACK_BOTTOM != 0xffff8000ULL || \
+    KVM_PAGE_SIZE != 0x1000 || KVM_MAX_VCPU != 4
+#error "one_exception_handler assumes EL1 stack at 0xffff1000, EL2 stack at 0xffff8000, 4KB pages, KVM_MAX_VCPU == 4"
+#endif
+	asm volatile(
+	    R"(.global one_exception_handler
+	       one_exception_handler:
+	       # Reinitialize SP_ELx to this vCPU's EL1 or EL2 stack top in case the faulting code
+	       # corrupted or misaligned SP (this handler never returns).
+	       mrs x1, tpidr_el1
+	       cmp x1, #4
+	       csel x1, x1, xzr, lo
+	       add x1, x1, #1
+	       lsl x1, x1, #12
+	       # Compute (EL1_or_EL2_stack_bottom - 128) + (cpu_id + 1) * 4KB cleanly across EL1/EL2.
+	       movz x2, #0x0f80
+	       movz x3, #0x7f80
+	       mrs x4, CurrentEL
+	       tst x4, #8
+	       csel x2, x3, x2, ne
+	       movk x2, #0xffff, lsl #16
+	       add x1, x2, x1
+	       mov sp, x1
+
+	       bl guest_exception_handler)"
+	    :
+	    :
+	    : "memory");
+}
 
 // Default IRQ handler.
 #define IRQ_ENTRY        \
 	".balign 0x80\n" \
 	"b one_irq_handler\n"
 
-// Unused IRQ entry.
-#define IRQ_ENTRY_DUMMY  \
-	".balign 0x80\n" \
+// Catch-all entry for exceptions that cannot be resumed with a plain eret.
+#define EXCEPTION_ENTRY(vector)  \
+	".balign 0x80\n"         \
+	"mov x0, #" #vector "\n" \
+	"b one_exception_handler\n"
+
+// Current EL with SPx synchronous handler: resume SVC64 (SYZOS_API_SVC) via eret; handle
+// self-hosted hardware debug exceptions (BREAKPT_CUR=0x31, SOFTSTP_CUR=0x33, WATCHPT_CUR=0x35)
+// by masking debug exceptions in SPSR_ELx.D so eret resumes cleanly past the trapped instruction
+// while keeping ESR_ELx/ELR_ELx/FAR_ELx observable; treat all other synchronous faults (UDF, BRK,
+// aborts, etc.) as fatal.
+#define SYNC_SPX_ENTRY              \
+	".balign 0x80\n"            \
+	"msr tpidrro_el0, x0\n"     \
+	"mrs x0, CurrentEL\n"       \
+	"tbnz x0, #3, 1f\n"         \
+	"mrs x0, esr_el1\n"         \
+	"b 2f\n"                    \
+	"1:\n"                      \
+	"mrs x0, esr_el2\n"         \
+	"2:\n"                      \
+	"lsr x0, x0, #26\n"         \
+	"cmp x0, #0x15\n"           \
+	"b.eq 5f\n"                 \
+	"cmp x0, #0x31\n"           \
+	"b.eq 3f\n"                 \
+	"cmp x0, #0x33\n"           \
+	"b.eq 3f\n"                 \
+	"cmp x0, #0x35\n"           \
+	"b.eq 3f\n"                 \
+	"mov x0, #4\n"              \
+	"b one_exception_handler\n" \
+	"3:\n"                      \
+	"mrs x0, CurrentEL\n"       \
+	"tbnz x0, #3, 4f\n"         \
+	"mrs x0, spsr_el1\n"        \
+	"orr x0, x0, #0x200\n"      \
+	"msr spsr_el1, x0\n"        \
+	"b 5f\n"                    \
+	"4:\n"                      \
+	"mrs x0, spsr_el2\n"        \
+	"orr x0, x0, #0x200\n"      \
+	"msr spsr_el2, x0\n"        \
+	"5:\n"                      \
+	"mrs x0, tpidrro_el0\n"     \
 	"eret\n"
 
 // clang-format off
@@ -823,29 +1108,28 @@ GUEST_CODE static void guest_vector_table_fn()
 	    ".balign 2048\n"
 	    "guest_vector_table:\n"
 		// Exception handlers for current EL with SP0.
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
+		EXCEPTION_ENTRY(0)
+		EXCEPTION_ENTRY(1)
+		EXCEPTION_ENTRY(2)
+		EXCEPTION_ENTRY(3)
 
 		// Exception handlers for current EL with SPx.
-		IRQ_ENTRY_DUMMY
-		// Only handle IRQ/vIRQ for now.
+		SYNC_SPX_ENTRY
 		IRQ_ENTRY
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
+		EXCEPTION_ENTRY(6)
+		EXCEPTION_ENTRY(7)
 
 		// Exception handlers for lower EL using AArch64.
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
+		EXCEPTION_ENTRY(8)
+		EXCEPTION_ENTRY(9)
+		EXCEPTION_ENTRY(10)
+		EXCEPTION_ENTRY(11)
 
 		// Exception handlers for lower EL using AArch32.
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY
-		IRQ_ENTRY_DUMMY);
+		EXCEPTION_ENTRY(12)
+		EXCEPTION_ENTRY(13)
+		EXCEPTION_ENTRY(14)
+		EXCEPTION_ENTRY(15));
 }
 // clang-format on
 
@@ -944,12 +1228,20 @@ struct its_cmd_block {
 
 // Guest memcpy implementation is using volatile accesses to prevent the compiler from optimizing it
 // into a memcpy() call.
-GUEST_CODE static noinline void guest_memcpy(void* dst, void* src, size_t size)
+GUEST_CODE static noinline void guest_memcpy(void* dst, const void* src, size_t size)
 {
 	volatile char* pdst = (char*)dst;
-	volatile char* psrc = (char*)src;
+	const volatile char* psrc = (const volatile char*)src;
 	for (size_t i = 0; i < size; i++)
 		pdst[i] = psrc[i];
+}
+
+// Read a little-endian uint32 byte-by-byte so packed fields do not emit unaligned loads that
+// trap on Device memory when the MMU is off.
+GUEST_CODE static uint32 guest_read_u32_unaligned(const volatile void* ptr)
+{
+	const volatile uint8* p = (const volatile uint8*)ptr;
+	return (uint32)p[0] | ((uint32)p[1] << 8) | ((uint32)p[2] << 16) | ((uint32)p[3] << 24);
 }
 
 // Send an ITS command by copying it to the command queue at the offset defined by GITS_CWRITER.
@@ -979,8 +1271,7 @@ GUEST_CODE static unsigned long its_find_baser(unsigned int type)
 			return offset;
 	}
 
-	GUEST_ASSERT(0);
-	return -1;
+	guest_fatal(UEXIT_ASSERT);
 }
 
 GUEST_CODE static void its_install_table(unsigned int type, uint64 base, size_t size)
@@ -1078,15 +1369,16 @@ GUEST_CODE static void its_encode_valid(struct its_cmd_block* cmd, int valid)
 	its_mask_encode(&cmd->raw_cmd[2], !!valid, 63, 63);
 }
 
-GUEST_CODE static void its_encode_target(struct its_cmd_block* cmd, uint64 target_addr)
+// KVM advertises GITS_TYPER.PTA == 0, so RDbase in bits [51:16] is the linear vCPU ID.
+GUEST_CODE static void its_encode_target(struct its_cmd_block* cmd, uint32 vcpu_id)
 {
-	its_mask_encode(&cmd->raw_cmd[2], target_addr >> 16, 51, 16);
+	its_mask_encode(&cmd->raw_cmd[2], vcpu_id, 51, 16);
 }
 
 // RDbase2 encoded in the fourth double word of the command.
-GUEST_CODE static void its_encode_target2(struct its_cmd_block* cmd, uint64 target_addr)
+GUEST_CODE static void its_encode_target2(struct its_cmd_block* cmd, uint32 vcpu_id)
 {
-	its_mask_encode(&cmd->raw_cmd[3], target_addr >> 16, 51, 16);
+	its_mask_encode(&cmd->raw_cmd[3], vcpu_id, 51, 16);
 }
 
 GUEST_CODE static void its_encode_collection(struct its_cmd_block* cmd, uint16 col)
@@ -1142,14 +1434,14 @@ GUEST_CODE static void its_send_mapti_cmd(uint64 cmdq_base, uint32 device_id,
 }
 
 GUEST_CODE static void its_send_devid_eventid_icid_cmd(uint64 cmdq_base, uint8 cmd_nr, uint32 device_id,
-						       uint32 event_id, uint32 intid)
+						       uint32 event_id, uint32 coll_id)
 {
 	struct its_cmd_block cmd;
 	guest_memzero(&cmd, sizeof(cmd));
 	its_encode_cmd(&cmd, cmd_nr);
 	its_encode_devid(&cmd, device_id);
 	its_encode_event_id(&cmd, event_id);
-	its_encode_phys_id(&cmd, intid);
+	its_encode_collection(&cmd, coll_id);
 	its_send_cmd(cmdq_base, &cmd);
 }
 
@@ -1189,6 +1481,8 @@ its_send_invall_cmd(uint64 cmdq_base, uint32 collection_id)
 // table itself is 64K.
 // TODO(glider): it may be interesting to use a different size here.
 #define SYZOS_NUM_IDBITS 16
+// Each device gets one SZ_64K ITT table with 8-byte ITTEs.
+#define ITS_MAX_EVENTS (SZ_64K / 8)
 
 GUEST_CODE static void its_send_sync_cmd(uint64 cmdq_base, uint32 vcpu_id)
 {
@@ -1208,42 +1502,48 @@ GUEST_CODE static void its_send_sync_cmd(uint64 cmdq_base, uint32 vcpu_id)
 GUEST_CODE static noinline void guest_handle_its_send_cmd(struct api_call_its_send_cmd* cmd)
 {
 	volatile uint8 type = cmd->type;
+	uint8 valid = cmd->valid;
+	uint32 cpuid = guest_read_u32_unaligned(&cmd->cpuid);
+	uint32 devid = guest_read_u32_unaligned(&cmd->devid);
+	uint32 eventid = guest_read_u32_unaligned(&cmd->eventid);
+	uint32 intid = guest_read_u32_unaligned(&cmd->intid);
+	uint32 cpuid2 = guest_read_u32_unaligned(&cmd->cpuid2);
+
 	if (type == GITS_CMD_MAPD) {
-		uint64 itt_base = ARM64_ADDR_ITS_ITT_TABLES + cmd->devid * SZ_64K;
-		its_send_mapd_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cmd->devid, itt_base,
-				  SYZOS_NUM_IDBITS, cmd->valid);
+		if (devid >= ITS_MAX_DEVICES)
+			return;
+		uint64 itt_base = ARM64_ADDR_ITS_ITT_TABLES + (uint64)devid * SZ_64K;
+		its_send_mapd_cmd(ARM64_ADDR_ITS_CMDQ_BASE, devid, itt_base,
+				  SYZOS_NUM_IDBITS, valid);
 		return;
 	}
 	if (type == GITS_CMD_MAPC) {
-		its_send_mapc_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cmd->cpuid, cmd->cpuid,
-				  cmd->valid);
+		its_send_mapc_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cpuid, cpuid, valid);
 		return;
 	}
 	if (type == GITS_CMD_MAPTI) {
-		its_send_mapti_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cmd->devid, cmd->eventid,
-				   cmd->cpuid, cmd->intid);
+		its_send_mapti_cmd(ARM64_ADDR_ITS_CMDQ_BASE, devid, eventid, cpuid, intid);
 		return;
 	}
 	if (type == GITS_CMD_MAPI || type == GITS_CMD_MOVI) {
 		its_send_devid_eventid_icid_cmd(ARM64_ADDR_ITS_CMDQ_BASE, type,
-						cmd->devid, cmd->eventid, cmd->intid);
+						devid, eventid, cpuid);
 		return;
 	}
 	if (type == GITS_CMD_MOVALL) {
-		its_send_movall_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cmd->cpuid, cmd->cpuid2);
+		its_send_movall_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cpuid, cpuid2);
 		return;
 	}
 	if (type == GITS_CMD_INVALL) {
-		its_send_invall_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cmd->cpuid);
+		its_send_invall_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cpuid);
 		return;
 	}
 	if (type == GITS_CMD_INT || type == GITS_CMD_INV || type == GITS_CMD_DISCARD || type == GITS_CMD_CLEAR) {
-		its_send_devid_eventid_cmd(ARM64_ADDR_ITS_CMDQ_BASE, type, cmd->devid,
-					   cmd->eventid);
+		its_send_devid_eventid_cmd(ARM64_ADDR_ITS_CMDQ_BASE, type, devid, eventid);
 		return;
 	}
 	if (type == GITS_CMD_SYNC) {
-		its_send_sync_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cmd->cpuid);
+		its_send_sync_cmd(ARM64_ADDR_ITS_CMDQ_BASE, cpuid);
 		return;
 	}
 }
@@ -1275,17 +1575,17 @@ GUEST_CODE static noinline void guest_setup_its_mappings(uint64 cmdq_base,
 	}
 }
 
-GUEST_CODE static void guest_invalidate_all_rdists(uint64 cmdq_base, int nr_cpus)
+GUEST_CODE static void guest_invalidate_all_rdists(uint64 cmdq_base, uint32 nr_cpus)
 {
-	for (int i = 0; i < nr_cpus; i++)
+	for (uint32 i = 0; i < nr_cpus; i++)
 		its_send_invall_cmd(cmdq_base, i);
 }
 
-// Set up GIRC_PROPBASER and GICR_PENDBASER.
-void gic_rdist_enable_lpis(uint64 cfg_table, size_t cfg_table_size,
-			   uint64 pend_table)
+// Set up GICR_PROPBASER and GICR_PENDBASER for a redistributor.
+GUEST_CODE static void gic_rdist_enable_lpis(uint32 cpu, uint64 cfg_table,
+					     uint64 pend_table)
 {
-	uint64 rdist_base = gicr_base_cpu(get_cpu_id());
+	uint64 rdist_base = gicr_base_cpu(cpu);
 	uint64 val = (cfg_table |
 		      GICR_PROPBASER_InnerShareable |
 		      GICR_PROPBASER_RaWaWb |
@@ -1298,7 +1598,7 @@ void gic_rdist_enable_lpis(uint64 cfg_table, size_t cfg_table_size,
 	       GICR_PENDBASER_RaWaWb);
 	writeq(val, rdist_base + GICR_PENDBASER);
 
-	uint64 ctlr = readl(rdist_base + GICR_CTLR);
+	uint32 ctlr = readl(rdist_base + GICR_CTLR);
 	ctlr |= GICR_CTLR_ENABLE_LPIS;
 	writel(ctlr, rdist_base + GICR_CTLR);
 }
@@ -1313,21 +1613,34 @@ void gic_rdist_enable_lpis(uint64 cfg_table, size_t cfg_table_size,
 //   452158:       3d800000        str     q0, [x0]
 //   45215c:       d65f03c0        ret
 // , which for some reason hangs.
-GUEST_CODE static noinline void configure_lpis(uint64 prop_table, int nr_devices, int nr_events)
+GUEST_CODE static noinline void configure_lpis(uint64 prop_table, uint32 nr_devices, uint32 nr_events)
 {
-	int nr_lpis = nr_devices * nr_events;
+	uint32 nr_lpis = nr_devices * nr_events;
 	volatile uint8* tbl = (uint8*)prop_table;
-	for (int i = 0; i < nr_lpis; i++) {
+	for (uint32 i = 0; i < nr_lpis; i++) {
 		tbl[i] = LPI_PROP_DEFAULT_PRIO |
 			 LPI_PROP_GROUP1 |
 			 LPI_PROP_ENABLED;
 	}
 }
 
-GUEST_CODE static void guest_prepare_its(int nr_cpus, int nr_devices, int nr_events)
+GUEST_CODE static void guest_prepare_its(uint64 nr_cpus, uint64 nr_devices, uint64 nr_events)
 {
+	if (nr_cpus > KVM_MAX_VCPU)
+		nr_cpus = KVM_MAX_VCPU;
+	if (nr_devices > ITS_MAX_DEVICES)
+		nr_devices = ITS_MAX_DEVICES;
+	if (nr_events > ITS_MAX_EVENTS)
+		nr_events = ITS_MAX_EVENTS;
+	// LPI IDs start at GIC_LPI_OFFSET, so the 64K property table holds at most SZ_64K - GIC_LPI_OFFSET IDs.
+	uint64 max_lpis = SZ_64K - GIC_LPI_OFFSET;
+	if ((nr_devices > 0) && (nr_events > max_lpis / nr_devices))
+		nr_events = max_lpis / nr_devices;
+
 	configure_lpis(ARM64_ADDR_ITS_PROP_TABLE, nr_devices, nr_events);
-	gic_rdist_enable_lpis(ARM64_ADDR_ITS_PROP_TABLE, SZ_64K, ARM64_ADDR_ITS_PEND_TABLES);
+	for (uint32 i = 0; i < nr_cpus; i++)
+		gic_rdist_enable_lpis(i, ARM64_ADDR_ITS_PROP_TABLE,
+				      ARM64_ADDR_ITS_PEND_TABLES + (uint64)i * SZ_64K);
 	its_init(ARM64_ADDR_ITS_COLL_TABLE, ARM64_ADDR_ITS_DEVICE_TABLE, ARM64_ADDR_ITS_CMDQ_BASE);
 	guest_setup_its_mappings(ARM64_ADDR_ITS_CMDQ_BASE, ARM64_ADDR_ITS_ITT_TABLES, nr_events, nr_devices, nr_cpus);
 	guest_invalidate_all_rdists(ARM64_ADDR_ITS_CMDQ_BASE, nr_cpus);

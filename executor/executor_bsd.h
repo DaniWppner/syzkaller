@@ -11,8 +11,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#if GOOS_openbsd
-#include <sys/sysctl.h>
+#if GOOS_freebsd
+#include <sys/procctl.h>
+#include <sys/wait.h>
 #endif
 
 static void os_init(int argc, char** argv, void* data, size_t data_size)
@@ -48,8 +49,53 @@ static void os_init(int argc, char** argv, void* data, size_t data_size)
 	sigaction(SIGCHLD, &act, nullptr);
 }
 
-static intptr_t execute_syscall(const call_t* c, intptr_t a[kMaxArgs])
+// Test programs run as root and BSDs don't have pid namespaces, so a single kill(-1, ...)
+// (or one of its equivalents) kills sshd, the executor runner and other system processes,
+// and we lose the connection to the VM. Restrict signals to the program's own process group
+// (which contains only the executor processes of this proc and the processes they created).
+static bool in_own_process_group(int pid)
 {
+	return pid > 0 && getpgid(pid) == getpgrp();
+}
+
+static bool signals_foreign_processes(const call_t* c, intptr_t a[kMaxArgs])
+{
+	if (strcmp(c->name, "kill") == 0) {
+		int pid = (int)a[0];
+		if (pid == 0)
+			return false; // own process group
+		if (pid < 0)
+			return pid == -1 || -pid != getpgrp();
+		return !in_own_process_group(pid);
+	}
+	if (strcmp(c->name, "sigqueue") == 0)
+		return !in_own_process_group((int)a[0]);
+#if GOOS_freebsd
+	if (strcmp(c->name, "procctl$PROC_REAP_KILL") == 0) {
+		// The signal is delivered to descendants of the target process' reaper, which is init
+		// unless the target has acquired the reaper status itself. So only allow this
+		// for the program process itself, and only if it is a reaper.
+		if ((idtype_t)a[0] != P_PID)
+			return false; // rejected by the kernel
+		int pid = (int)a[1];
+		if (pid != 0 && pid != getpid())
+			return true;
+		struct procctl_reaper_status rs = {};
+		if (procctl(P_PID, getpid(), PROC_REAP_STATUS, &rs))
+			return true;
+		return !(rs.rs_flags & REAPER_STATUS_OWNED);
+	}
+#endif
+	return false;
+}
+
+// Disable kCFI: syz-sysgen casts target functions to the 9-arg syscall_t, which traps with SIGILL on mismatch.
+static NO_SANITIZE_KCFI intptr_t execute_syscall(const call_t* c, intptr_t a[kMaxArgs])
+{
+	if (signals_foreign_processes(c, a)) {
+		errno = EPERM;
+		return -1;
+	}
 	if (c->call)
 		return c->call(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
 #if GOOS_openbsd
@@ -108,52 +154,33 @@ static void cover_mmap(cover_t* cov)
 {
 	if (cov->mmap_alloc_ptr != NULL)
 		fail("cover_mmap invoked on an already mmapped cover_t object");
+	if (cov->data_size == 0)
+		fail("cover_t structure is corrupted");
 	cov->mmap_alloc_size = cov->data_size;
 	void* mmap_ptr = mmap(NULL, cov->mmap_alloc_size, PROT_READ | PROT_WRITE,
 			      MAP_SHARED, cov->fd, 0);
 	if (mmap_ptr == MAP_FAILED)
 		fail("cover mmap failed");
 	cov->mmap_alloc_ptr = (char*)mmap_ptr;
+#if GOOS_freebsd || GOOS_openbsd
+	// Only the first page needs to be writable to reset the coverage count in cover_reset().
+	long page_size = sysconf(_SC_PAGESIZE);
+	if (page_size <= 0 || (size_t)page_size >= cov->mmap_alloc_size ||
+	    mprotect(cov->mmap_alloc_ptr + page_size, cov->mmap_alloc_size - page_size, PROT_READ))
+		exitf("failed to mprotect kcov buffer");
+#endif
 	cov->data = (char*)mmap_ptr;
 	cov->data_end = cov->data + cov->mmap_alloc_size;
 	cov->data_offset = is_kernel_64_bit ? sizeof(uint64_t) : sizeof(uint32_t);
 	cov->pc_offset = 0;
 }
 
-static void cover_protect(cover_t* cov)
+static void cover_protect()
 {
-	if (cov->mmap_alloc_ptr == NULL)
-		fail("cover_protect invoked on an unmapped cover_t object");
-#if GOOS_freebsd
-	size_t mmap_alloc_size = kCoverSize * KCOV_ENTRY_SIZE;
-	long page_size = sysconf(_SC_PAGESIZE);
-	if (page_size > 0)
-		mprotect(cov->mmap_alloc_ptr + page_size, mmap_alloc_size - page_size,
-			 PROT_READ);
-#elif GOOS_openbsd
-	int mib[2], page_size;
-	size_t mmap_alloc_size = kCoverSize * sizeof(uintptr_t);
-	mib[0] = CTL_HW;
-	mib[1] = HW_PAGESIZE;
-	size_t len = sizeof(page_size);
-	if (sysctl(mib, ARRAY_SIZE(mib), &page_size, &len, NULL, 0) != -1)
-		mprotect(cov->mmap_alloc_ptr + page_size, mmap_alloc_size - page_size, PROT_READ);
-#endif
 }
 
-static void cover_unprotect(cover_t* cov)
+static void cover_unprotect()
 {
-	if (cov == nullptr)
-		fail("cover_unprotect invoked without cover_t");
-	if (cov->mmap_alloc_ptr == NULL)
-		fail("cover_unprotect invoked on an unmapped cover_t object");
-#if GOOS_freebsd
-	size_t mmap_alloc_size = kCoverSize * KCOV_ENTRY_SIZE;
-	mprotect(cov->mmap_alloc_ptr, mmap_alloc_size, PROT_READ | PROT_WRITE);
-#elif GOOS_openbsd
-	size_t mmap_alloc_size = kCoverSize * sizeof(uintptr_t);
-	mprotect(cov->mmap_alloc_ptr, mmap_alloc_size, PROT_READ | PROT_WRITE);
-#endif
 }
 
 static void cover_enable(cover_t* cov, bool collect_comps, bool extra)

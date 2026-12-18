@@ -263,6 +263,44 @@ func TestSubsystemPage(t *testing.T) {
 	assert.NotContains(t, string(reply), crash2.Title)
 }
 
+func TestRouteLabelVisibility(t *testing.T) {
+	c := NewCtx(t)
+	defer c.Close()
+
+	client := c.makeClient(clientPublicEmail, keyPublicEmail, true)
+	build := testBuild(1)
+	client.UploadBuild(build)
+	crash := testCrash(build, 1)
+	client.ReportCrash(crash)
+	extID := c.pollEmailExtID()
+
+	_, bugKey, err := findBugByReportingID(c.ctx, extID)
+	require.NoError(t, err)
+	require.NoError(t, updateSingleBug(c.ctx, bugKey, func(bug *Bug) error {
+		return bug.SetLabels(makeLabelSet(c.ctx, bug), []BugLabel{{Label: RouteLabel, Value: "route-a"}})
+	}))
+
+	// The label is only displayed on the bug page and only to authorized users.
+	bugURL := "/bug?extid=" + extID
+	reply, err := c.AuthGET(AccessPublic, bugURL)
+	require.NoError(t, err)
+	assert.NotContains(t, string(reply), "route:")
+	reply, err = c.AuthGET(AccessUser, bugURL)
+	require.NoError(t, err)
+	assert.Contains(t, string(reply), "route:route-a")
+	reply, err = c.AuthGET(AccessUser, "/access-public-email")
+	require.NoError(t, err)
+	assert.Contains(t, string(reply), crash.Title)
+	assert.NotContains(t, string(reply), "route:")
+
+	// Filtering by the label is also restricted.
+	filterURL := "/access-public-email?label=route:route-a"
+	checkLoginRedirect(c, AccessPublic, filterURL)
+	reply, err = c.AuthGET(AccessUser, filterURL)
+	require.NoError(t, err)
+	assert.Contains(t, string(reply), crash.Title)
+}
+
 func TestMultiLabelFilter(t *testing.T) {
 	c := NewCtx(t)
 	defer c.Close()
@@ -534,6 +572,75 @@ func TestDupReproNotShownInList(t *testing.T) {
 	require.Equal(t, crash.Title, bug.Title)
 	assert.False(t, bug.HasCRepro)
 	assert.False(t, bug.HasSyzRepro)
-	// Crashes are still merged, though.
-	assert.EqualValues(t, 2, bug.NumCrashes)
+}
+
+// The crash count and the last crash time of duplicate bugs must not be merged
+// into the canonical bug's own fields on the bug list pages; instead, the
+// duplicates' crashes are shown separately as "N (+M)".
+func TestDupCrashesInList(t *testing.T) {
+	c := NewCtx(t)
+	defer c.Close()
+
+	build := testBuild(1)
+	require.NoError(t, c.client.UploadBuild(build))
+
+	crash := testCrash(build, 1)
+	crash.Title = "canonical bug"
+	_, err := c.client.ReportCrash(crash)
+	require.NoError(t, err)
+
+	c.advanceTime(time.Hour)
+	dupCrash := testCrash(build, 2)
+	dupCrash.Title = "dup bug"
+	_, err = c.client.ReportCrash(dupCrash)
+	require.NoError(t, err)
+	_, err = c.client.ReportCrash(dupCrash)
+	require.NoError(t, err)
+
+	reports := map[string]*dashapi.BugReport{}
+	for _, rep := range c.globalClient.pollBugs(2) {
+		reports[rep.Title] = rep
+	}
+	c.globalClient.updateBug(reports[dupCrash.Title].ID, dashapi.BugStatusDup, reports[crash.Title].ID)
+
+	groups, err := fetchNamespaceBugs(c.ctx, AccessAdmin, "test1", nil)
+	require.NoError(t, err)
+
+	var listed []*uiBug
+	for _, group := range groups {
+		listed = append(listed, group.Bugs...)
+	}
+	require.Len(t, listed, 1, "the dup must not be listed separately")
+	bug := listed[0]
+	require.Equal(t, crash.Title, bug.Title)
+	assert.EqualValues(t, 1, bug.NumCrashes)
+	assert.Equal(t, bug.FirstTime, bug.LastTime)
+	assert.Equal(t, 1, bug.NumDups)
+	assert.EqualValues(t, 2, bug.DupNumCrashes)
+
+	reply, err := c.AuthGET(AccessAdmin, "/test1")
+	require.NoError(t, err)
+	assert.Contains(t, string(reply), `>1 (+2)</td>`)
+}
+
+// A kernel.org tree must be listed once even if managers refer to it by different (git:// and https://) addresses.
+func TestReposPageRepoSchemes(t *testing.T) {
+	c := NewCtx(t)
+	defer c.Close()
+
+	const (
+		gitRepo   = "git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
+		httpsRepo = "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git"
+	)
+	build1 := testBuild(1)
+	build1.KernelRepo, build1.KernelBranch = gitRepo, "master"
+	require.NoError(t, c.client.UploadBuild(build1))
+	build2 := testBuild(2)
+	build2.KernelRepo, build2.KernelBranch = httpsRepo, "master"
+	require.NoError(t, c.client.UploadBuild(build2))
+
+	page, err := c.AuthGET(AccessAdmin, "/test1/repos")
+	require.NoError(t, err)
+	assert.Equal(t, 1, bytes.Count(page, []byte("<td>"+httpsRepo+"</td>")))
+	assert.NotContains(t, string(page), gitRepo)
 }

@@ -20,7 +20,7 @@ env:
 jobs:
   aux:
     runs-on: ubuntu-latest
-    container: gcr.io/syzkaller/env:latest
+    container: gcr.io/syzkaller/env@sha256:9b30f0a771980bb75689e310febc65b91e8245bf6739c8b8cbd6d853b43c7fe0
     env:
       GOPATH: /__w/syzkaller/syzkaller/gopath
       CI: true
@@ -53,7 +53,9 @@ jobs:
 
   build:
     runs-on: ubuntu-22.04-16core
-    container: gcr.io/syzkaller/env:latest
+    container:
+      image: gcr.io/syzkaller/env@sha256:9b30f0a771980bb75689e310febc65b91e8245bf6739c8b8cbd6d853b43c7fe0
+      options: --cap-add=SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined --security-opt systempaths=unconfined
     env:
       GOPATH: /__w/syzkaller/syzkaller/gopath
       CI: true
@@ -82,7 +84,9 @@ jobs:
 
   dashboard:
     runs-on: ubuntu-22.04-16core
-    container: gcr.io/syzkaller/env:latest
+    container:
+      image: gcr.io/syzkaller/env@sha256:9b30f0a771980bb75689e310febc65b91e8245bf6739c8b8cbd6d853b43c7fe0
+      options: --cap-add=SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined --security-opt systempaths=unconfined
     env:
       GOPATH: /__w/syzkaller/syzkaller/gopath
       CI: true
@@ -111,7 +115,7 @@ jobs:
 
   arch:
     runs-on: ubuntu-latest
-    container: gcr.io/syzkaller/env:latest
+    container: gcr.io/syzkaller/env@sha256:9b30f0a771980bb75689e310febc65b91e8245bf6739c8b8cbd6d853b43c7fe0
     env:
       GOPATH: /__w/syzkaller/syzkaller/gopath
       CI: true
@@ -136,8 +140,11 @@ jobs:
 
   race:
     runs-on: ubuntu-22.04-16core
-    container: gcr.io/syzkaller/env:latest
-    timeout-minutes: 15 # Q1 2024 experiments may affect timeout, let's relax it
+    container:
+      image: gcr.io/syzkaller/env@sha256:9b30f0a771980bb75689e310febc65b91e8245bf6739c8b8cbd6d853b43c7fe0
+      options: --cap-add=SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined --security-opt systempaths=unconfined
+    # Sandboxed unit tests in bwrap add overhead under -race.
+    timeout-minutes: 20
     env:
       GOPATH: /__w/syzkaller/syzkaller/gopath
       CI: true
@@ -162,7 +169,9 @@ jobs:
 
   race_dashboard:
     runs-on: ubuntu-22.04-16core
-    container: gcr.io/syzkaller/env:latest
+    container:
+      image: gcr.io/syzkaller/env@sha256:9b30f0a771980bb75689e310febc65b91e8245bf6739c8b8cbd6d853b43c7fe0
+      options: --cap-add=SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined --security-opt systempaths=unconfined
     env:
       GOPATH: /__w/syzkaller/syzkaller/gopath
       CI: true
@@ -184,7 +193,7 @@ jobs:
 
   old:
     runs-on: ubuntu-latest
-    container: gcr.io/syzkaller/old-env:latest
+    container: gcr.io/syzkaller/old-env@sha256:60fc8bcaf14c3d4163777035d092af96ff09af80f12bbae2927f534e31d3967e
     env:
       GOPATH: /__w/syzkaller/syzkaller/gopath
       GOMODCACHE: /syzkaller/.cache/gomod
@@ -207,7 +216,7 @@ jobs:
   gvisor:
     runs-on: ubuntu-latest
     container:
-      image: gcr.io/syzkaller/syzbot:latest
+      image: gcr.io/syzkaller/syzbot@sha256:8210591b4a98049c91a0bc0fd97376584918cbc75f08becb5a3fa500309cf93b
       options: --privileged
     env:
       GOPATH: /__w/syzkaller/syzkaller/gopath

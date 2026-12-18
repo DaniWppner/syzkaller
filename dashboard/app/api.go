@@ -40,7 +40,6 @@ import (
 	db "google.golang.org/appengine/v2/datastore"
 	"google.golang.org/appengine/v2/log"
 	aemail "google.golang.org/appengine/v2/mail"
-	"google.golang.org/appengine/v2/user"
 )
 
 func initAPIHandlers() {
@@ -633,6 +632,7 @@ func uploadBuild(ctx context.Context, now time.Time, ns string, req *dashapi.Bui
 		KernelCommitDate:    req.KernelCommitDate,
 		KernelConfig:        configID,
 		Assets:              newAssets,
+		BuildEnv:            BuildEnv(req.BuildEnv),
 	}
 	if _, err := db.Put(ctx, buildKey(ctx, ns, req.ID), build); err != nil {
 		return nil, false, err
@@ -911,7 +911,7 @@ func reportCrash(ctx context.Context, build *Build, req *dashapi.Crash) (*Bug, e
 		(bug.NumCrashes == 0 ||
 			!bug.HasRepro() && crashHasRepro)
 	if calculateSubsystems {
-		newSubsystems, err = inferSubsystems(ctx, bug, bugKey, &debugtracer.NullTracer{})
+		newSubsystems, err = inferSubsystems(ctx, bug.Namespace, bugKey, bug.AIRootCause.Files, &debugtracer.NullTracer{})
 		if err != nil {
 			log.Errorf(ctx, "%q: failed to extract subsystems: %s", bug.Title, err)
 			return nil, err
@@ -930,6 +930,10 @@ func reportCrash(ctx context.Context, build *Build, req *dashapi.Crash) (*Bug, e
 		if crashHasRepro {
 			bug.NumRepro++
 			bug.LastReproTime = now
+		}
+		if crashHasRepro && !bug.HasHeadRepro() {
+			// A reproducer makes the bug eligible for more AI workflows, don't wait for the daily check.
+			bug.AIJobCheck = 0
 		}
 		bug.UpdateReproLevel(hasC, hasSyz, now)
 		bug.UpdateHeadReproLevel(hasC, hasSyz)
@@ -1178,10 +1182,10 @@ func saveReproAttempt(ctx context.Context, bug *Bug, build *Build, log []byte) e
 	if entry.Log, err = putText(ctx, bug.Namespace, textReproLog, log); err != nil {
 		return err
 	}
+	bug.ReproAttempts = append(bug.ReproAttempts, entry)
 	if len(deleteKeys) > 0 {
 		return db.DeleteMulti(ctx, deleteKeys)
 	}
-	bug.ReproAttempts = append(bug.ReproAttempts, entry)
 	return nil
 }
 
@@ -1234,6 +1238,12 @@ func normalizeCrashTitle(title string) string {
 }
 
 func apiManagerStats(ctx context.Context, ns string, req *dashapi.ManagerStatsReq) (any, error) {
+	if req.Addr != "" {
+		u, err := url.Parse(req.Addr)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("invalid manager addr: %q", req.Addr)
+		}
+	}
 	now := timeNow(ctx)
 	err := updateManager(ctx, ns, req.Name, func(mgr *Manager, stats *ManagerStats) error {
 		mgr.Link = req.Addr
@@ -1625,6 +1635,7 @@ func needReproForBug(ctx context.Context, bug *Bug) bool {
 var dedupTextFor = map[string]bool{
 	textKernelConfig: true,
 	textMachineInfo:  true,
+	textAIRootCause:  true,
 }
 
 func putText(ctx context.Context, ns, tag string, data []byte) (int64, error) {
@@ -1728,14 +1739,10 @@ func GetEmails(r dashapi.Recipients, filter dashapi.RecipientType) []string {
 func checkClient(ctx context.Context, name0, secretPassword, oauthSubject, method string) (
 	APIClient, string, error) {
 	checkAuth := func(client APIClient) bool {
-		if strings.HasPrefix(client.Key, auth.OauthMagic) &&
-			subtle.ConstantTimeCompare([]byte(client.Key), []byte(oauthSubject)) == 1 {
-			return true
+		if strings.HasPrefix(client.Key, auth.OauthMagic) {
+			return subtle.ConstantTimeCompare([]byte(client.Key), []byte(oauthSubject)) == 1
 		}
-		if subtle.ConstantTimeCompare([]byte(client.Key), []byte(secretPassword)) == 1 {
-			return true
-		}
-		return false
+		return subtle.ConstantTimeCompare([]byte(client.Key), []byte(secretPassword)) == 1
 	}
 	checkClient := func(client APIClient, ns string) (APIClient, string, error) {
 		if !checkAuth(client) {
@@ -1807,7 +1814,7 @@ func recordEmergencyStop(ctx context.Context) error {
 	key := db.NewKey(ctx, "EmergencyStop", "all", 0, nil)
 	_, err := db.Put(ctx, key, &EmergencyStop{
 		Time: timeNow(ctx),
-		User: user.Current(ctx).Email,
+		User: currentUser(ctx).Email,
 	})
 	return err
 }

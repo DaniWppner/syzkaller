@@ -7,9 +7,14 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
+
+	"github.com/google/syzkaller/pkg/osutil"
+	"github.com/google/syzkaller/sys/targets"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParse(t *testing.T) {
@@ -20,9 +25,10 @@ func TestParse(t *testing.T) {
 	}{
 		{
 			0xffffffff8180a42e,
-			"0xffffffff8180a42e\n" +
-				"__asan_report_load2_noabort\n" +
-				"mm/kasan/report.c:320\n",
+			`0xffffffff8180a42e
+__asan_report_load2_noabort
+mm/kasan/report.c:320
+`,
 			[]Frame{
 				{
 					PC:     0xffffffff8180a42e,
@@ -35,11 +41,12 @@ func TestParse(t *testing.T) {
 		},
 		{
 			0xffffffff8180a42d,
-			"0xffffffff8180a42d\n" +
-				"kasan_report\n" +
-				"mm/kasan/report.c:301\n" +
-				"__asan_report_load2_noabort\n" +
-				"mm/kasan/report.c:320\n",
+			`0xffffffff8180a42d
+kasan_report
+mm/kasan/report.c:301
+__asan_report_load2_noabort
+mm/kasan/report.c:320
+`,
 			[]Frame{
 				{
 					PC:     0xffffffff8180a42d,
@@ -59,9 +66,10 @@ func TestParse(t *testing.T) {
 		},
 		{
 			0xffffffff82fdbe0b,
-			"0xffffffff82fdbe0b\n" +
-				"fbcon_invert_region\n" +
-				"drivers/video/console/fbcon.c:2750\n",
+			`0xffffffff82fdbe0b
+fbcon_invert_region
+drivers/video/console/fbcon.c:2750
+`,
 			[]Frame{
 				{
 					PC:     0xffffffff82fdbe0b,
@@ -74,9 +82,10 @@ func TestParse(t *testing.T) {
 		},
 		{
 			0xffffffff82fdbe1b,
-			"0xffffffff82fdbe1b\n" +
-				"fbcon_invert_region\n" +
-				"drivers/video/console/fbcon.c:0\n",
+			`0xffffffff82fdbe1b
+fbcon_invert_region
+drivers/video/console/fbcon.c:0
+`,
 			[]Frame{
 				{
 					PC:     0xffffffff82fdbe1b,
@@ -89,23 +98,26 @@ func TestParse(t *testing.T) {
 		},
 		{
 			0x123124,
-			"0x0000000000123124\n" +
-				"??\n" +
-				"??:0\n",
+			`0x0000000000123124
+??
+??:0
+`,
 			nil,
 		},
 		{
 			0xffffffffffffffff,
-			"0xffffffffffffffff\n" +
-				"??\n" +
-				"??:0\n",
+			`0xffffffffffffffff
+??
+??:0
+`,
 			nil,
 		},
 		{
 			0xffffffff81a2aff9,
-			"0xffffffff81a2aff9\n" +
-				"devpts_get_priv\n" +
-				"fs/devpts/inode.c:588 (discriminator 3)\n",
+			`0xffffffff81a2aff9
+devpts_get_priv
+fs/devpts/inode.c:588 (discriminator 3)
+`,
 			[]Frame{
 				{
 					PC:     0xffffffff81a2aff9,
@@ -208,4 +220,26 @@ func TestParse(t *testing.T) {
 	if want := len(lots) * len(addresses[0].frames); want != len(frames) {
 		t.Fatalf("want %v frames, got %v", want, len(frames))
 	}
+}
+
+func TestSymbolizeSandbox(t *testing.T) {
+	osutil.RequireSandbox(t)
+	symb := Make(targets.Get(targets.Linux, targets.AMD64))
+	t.Cleanup(symb.Close)
+
+	_, err := symb.Symbolize("testdata/nm.test.out", 0x400507)
+	require.NoError(t, err)
+
+	absTarget, err := filepath.Abs("testdata/nm.test.out")
+	require.NoError(t, err)
+	linkBin := filepath.Join(osutil.SandboxTempDir(t), "vmlinux-link")
+	require.NoError(t, os.Symlink(absTarget, linkBin))
+	_, err = symb.Symbolize(linkBin, 0x400507)
+	require.NoError(t, err)
+
+	secretBin := filepath.Join(osutil.SandboxTempDir(t), "secret.bin")
+	require.NoError(t, osutil.CopyFile("testdata/nm.test.out", secretBin))
+	require.NoError(t, os.Chmod(secretBin, 0600))
+	_, err = symb.Symbolize(secretBin, 0x400507)
+	require.Error(t, err)
 }

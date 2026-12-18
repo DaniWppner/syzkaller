@@ -4,47 +4,50 @@
 package triage
 
 import (
+	"io/fs"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/syzkaller/pkg/osutil"
 	"github.com/google/syzkaller/pkg/vcs"
 	"github.com/google/syzkaller/syz-cluster/pkg/api"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGitTreeOpsHead(t *testing.T) {
 	baseDir := t.TempDir()
 	repo := vcs.MakeTestRepo(t, baseDir)
 	// Emulate the behavior of the kernel-disk machinery.
-	osutil.WriteFile(filepath.Join(baseDir, "file.txt"), []byte("Some content"))
+	osutil.WriteSandboxFile(t, filepath.Join(baseDir, "file.txt"), []byte("Some content"))
 	repo.Git("add", "file.txt")
 	head1 := repo.CommitChange("first head")
 	repo.SetTag("mainline/main")
-	osutil.WriteFile(filepath.Join(baseDir, "file.txt"), []byte("Another content"))
+	osutil.WriteSandboxFile(t, filepath.Join(baseDir, "file.txt"), []byte("Another content"))
 	repo.Git("add", "file.txt")
 	head2 := repo.CommitChange("second head")
 	repo.SetTag("second/main")
 	// Verify that the right commits are queried.
-	ops, err := NewGitTreeOps(baseDir, false)
-	assert.NoError(t, err)
+	ops, err := NewGitTreeOps(baseDir, true)
+	require.NoError(t, err)
 	commit, err := ops.HeadCommit(&api.Tree{Name: "mainline", Branch: "main"})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, head1.Hash, commit.Hash)
 	commit, err = ops.HeadCommit(&api.Tree{Name: "second", Branch: "main"})
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, head2.Hash, commit.Hash)
 }
 
 func TestGitTreeOpsApply(t *testing.T) {
 	baseDir := t.TempDir()
 	repo := vcs.MakeTestRepo(t, baseDir)
-	osutil.WriteFile(filepath.Join(baseDir, "file.txt"), []byte("First\nSecond\nThird\n"))
+	osutil.WriteSandboxFile(t, filepath.Join(baseDir, "file.txt"), []byte("First\nSecond\nThird\n"))
 	repo.Git("add", "file.txt")
 	base := repo.CommitChange("base")
 
-	ops, err := NewGitTreeOps(baseDir, false)
-	assert.NoError(t, err)
+	ops, err := NewGitTreeOps(baseDir, true)
+	require.NoError(t, err)
 	// A series that does not apply must be distinguishable from a repository-level error.
 	err = ops.ApplySeries(base.Hash, [][]byte{goodPatch, wontApply})
 	assert.ErrorIs(t, err, ErrSeriesNotApplicable)
@@ -52,6 +55,40 @@ func TestGitTreeOpsApply(t *testing.T) {
 	assert.Error(t, err)
 	assert.NotErrorIs(t, err, ErrSeriesNotApplicable)
 	assert.NoError(t, ops.ApplySeries(base.Hash, [][]byte{goodPatch}))
+}
+
+func TestGitTreeOpsSharedCloneSandbox(t *testing.T) {
+	osutil.RequireSandbox(t)
+	// Emulate syz-cluster's setup-repo init container: "git clone --shared /kernel-repo /workdir".
+	kernelRepoDir := osutil.SandboxTempDir(t)
+	baseRepo := vcs.MakeTestRepo(t, kernelRepoDir)
+	osutil.WriteSandboxFile(t, filepath.Join(kernelRepoDir, "file.txt"), []byte("First\nSecond\nThird\n"))
+	baseRepo.Git("add", "file.txt")
+	base := baseRepo.CommitChange("base")
+	baseRepo.SetTag("mainline/main")
+
+	workDir := osutil.SandboxTempDir(t)
+	_, err := osutil.RunCmd(time.Minute, "", "git", "clone", "--shared",
+		"-c", "remote.origin.fetch=+refs/heads/*:refs/heads/*", kernelRepoDir, workDir)
+	require.NoError(t, err)
+	require.NoError(t, filepath.WalkDir(workDir, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return osutil.SandboxChown(p)
+	}))
+
+	ops, err := NewGitTreeOps(workDir, true)
+	require.NoError(t, err)
+	head, err := ops.HeadCommit(&api.Tree{Name: "mainline", Branch: "main"})
+	require.NoError(t, err)
+	assert.Equal(t, base.Hash, head.Hash)
+	require.NoError(t, ops.ApplySeries(base.Hash, [][]byte{goodPatch}))
+
+	// Verify standalone vcs.SandboxedGit (used by aflow triage tools) also reads shared objects.
+	out, err := vcs.SandboxedGit(workDir).Run("diff")
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "+First1")
 }
 
 var wontApply = []byte(`From dc2cf7bc4a9dbe170d47338d0fe6d2351c88c9d1 Mon Sep 17 00:00:00 2001

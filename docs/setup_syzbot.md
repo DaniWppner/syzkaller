@@ -85,7 +85,7 @@ cat <<EOF > /tmp/config.ci
         "syzkaller_repo": "https://github.com/google/syzkaller.git",
         "managers": [
                 {
-                        "repo": "git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+                        "repo": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
                         "repo_alias": "upstream",
                         "userspace": "disk.img",
                         "kernel_config": "config/linux/upstream-apparmor-kasan.config",
@@ -144,7 +144,12 @@ Type=simple
 User=root
 ExecStartPre=-/usr/bin/docker rm --force syz-ci
 ExecStartPre=/usr/bin/docker pull gcr.io/syzkaller/syzbot
+ExecStartPre=/usr/bin/docker container prune --filter="until=168h" -f
 ExecStartPre=/usr/bin/docker image prune --filter="dangling=true" -f
+# Go's cgo build cache does not track system C/C++ library changes (e.g. LLVM
+# major version bumps in gcr.io/syzkaller/syzbot), so clear the persistent cache
+# on each service restart.
+ExecStartPre=/bin/rm -rf /syzkaller/.cache/go-build
 # --privileged is required for pkg/osutil sandboxing,
 # otherwise unshare syscall fails with EPERM.
 # Consider giving it finer-grained permissions,
@@ -170,7 +175,7 @@ ExecStart=/usr/bin/docker run --rm --name syz-ci \
         --workdir /syzkaller \
         --env HOME=/syzkaller \
         gcr.io/syzkaller/syzbot \
-        /syzkaller/syz-ci -config config.ci
+        /syzkaller/syz-ci -config config.ci -exit-on-upgrade
 ExecStop=/usr/bin/docker stop -t 600 syz-ci
 Restart=always
 RestartSec=10
@@ -248,6 +253,7 @@ func init() {
 }
 var prodConfig = &GlobalConfig{
         AccessLevel:         AccessPublic,
+        CSRFSecret:          "$CSRF_SECRET",
         AuthDomains:         []string{"@google.com"},
         CoverPath:           "https://storage.googleapis.com/syzkaller/cover/",
         Clients: map[string]string{
@@ -271,7 +277,7 @@ var prodConfig = &GlobalConfig{
                         },
                         Repos: []KernelRepo{
                                 {
-                                        URL:               "git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+                                        URL:               "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
                                         Branch:            "master",
                                         Alias:             "upstream",
                                         ReportingPriority: 9,
@@ -330,7 +336,7 @@ cat <<EOF > /tmp/config.ci
         "syzkaller_repo": "https://github.com/google/syzkaller.git",
         "managers": [
                 {
-                        "repo": "git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+                        "repo": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
                         "repo_alias": "upstream",
                         "dashboard_client": "ci-upstream-kasan-gce",
                         "dashboard_key": "$MANAGER_KEY",

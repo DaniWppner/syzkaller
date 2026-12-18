@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/google/syzkaller/pkg/aflow"
@@ -39,6 +40,10 @@ type ReproCInputs struct {
 	VM        json.RawMessage
 	Syzkaller string
 	StraceBin string
+
+	// Optional prior root cause analysis from another workflow on the same bug.
+	// If present, initial-researcher verifies and builds on it instead of analyzing from scratch.
+	RootCauseAnalysis string `json:",omitempty"`
 }
 
 type FormatCArgs struct {
@@ -159,7 +164,12 @@ func TruncateLogFunc(ctx *aflow.Context, args TruncateLogArgs) (TruncateLogResul
 	truncate := func(log string, limit int) string {
 		lines := strings.Split(log, "\n")
 		if len(lines) > limit {
-			lines = lines[len(lines)-limit:]
+			half := limit / 2
+			lines = slices.Concat(
+				lines[:half],
+				[]string{fmt.Sprintf("... [truncated %d lines] ...", len(lines)-limit)},
+				lines[len(lines)-(limit-half):],
+			)
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -194,6 +204,11 @@ type OracleResult struct {
 	TerminalError string `jsonschema:"If a terminal environmental or hardware blocker is encountered (e.g., missing /dev/kvm or other required hardware, missing critical kernel modules/files, or sandbox restrictions that cannot be bypassed by C code edits), specify a descriptive error message explaining the missing dependency. Do NOT set this based on git commits mentioning bug titles or fixes. Otherwise, leave this empty."`
 }
 
+type InitialResearchResult struct {
+	BugExplanation       string `jsonschema:"Concise technical root cause analysis of the bug"`
+	InitialReproStrategy string `jsonschema:"Concrete step-by-step minimal C reproduction strategy"`
+}
+
 type GeneratorResult struct {
 	RawCandidateReproC string `jsonschema:"The C reproducer code"`
 	IsProbe            bool   `jsonschema:"-"`
@@ -213,12 +228,16 @@ type LoopControllerArgs struct {
 	// CapabilitiesVerified is the persisted capability check status across loop iterations.
 	CapabilitiesVerified bool
 	TerminalError        string
+	OracleFeedback       string
 }
 
 type LoopControllerResult struct {
-	ContinueSignal        string
-	ReproC                string
-	OracleFeedback        string
+	ContinueSignal string
+	ReproC         string
+	OracleFeedback string
+	// LatestOracleFeedback is the oracle feedback for the last attempt only,
+	// while OracleFeedback accumulates feedback for all attempts.
+	LatestOracleFeedback  string
 	Reproduced            bool
 	ReproducedBugTitle    string
 	ReproducedCrashReport string
@@ -256,9 +275,15 @@ func LoopControllerFunc(ctx *aflow.Context, args LoopControllerArgs) (LoopContro
 		if args.CandidateReproduced && !args.TitleMatches {
 			res.OracleFeedback = fmt.Sprintf(
 				"Collision detected: candidate reproducer triggered a crash with title %q, "+
-					"which does not match the expected bug.",
-				args.CandidateBugTitle,
+					"which does not match the expected bug.\n%s",
+				args.CandidateBugTitle, args.Feedback,
 			)
+		}
+		res.LatestOracleFeedback = res.OracleFeedback
+		attempt := strings.Count("\n"+args.OracleFeedback, "\n=== Attempt ") + 1
+		res.OracleFeedback = fmt.Sprintf("=== Attempt %d ===\n%s", attempt, res.OracleFeedback)
+		if args.OracleFeedback != "" {
+			res.OracleFeedback = args.OracleFeedback + "\n\n" + res.OracleFeedback
 		}
 		res.ContinueSignal = "continue"
 	}
@@ -367,7 +392,8 @@ func SaveReproCFunc(ctx *aflow.Context, args SaveReproCArgs) (SaveReproCResult, 
 var SaveReproC = aflow.NewFuncAction("save-repro-c", SaveReproCFunc)
 
 func init() {
-	tools := aflow.Tools(common.CodeAccessToolsWithGit(false), toolkit.ToolGetToolkit)
+	codeTools := common.CodeAccessToolsWithGit(false)
+	tools := aflow.Tools(codeTools, toolkit.ToolGetToolkit)
 	aflow.Register[ReproCInputs, ai.ReproCOutputs](
 		ai.WorkflowReproC,
 		"reproduce a kernel crash and generate a C reproducer",
@@ -380,13 +406,14 @@ func init() {
 				kernel.Build,
 				codesearcher.PrepareIndex,
 				&aflow.LLMAgent{
-					Name:        "initial-researcher",
-					Model:       aflow.DeepReasoningModel,
-					Reply:       "InitialReproStrategy",
-					TaskType:    aflow.FormalReasoningTask,
-					Instruction: initialResearcherInstruction,
-					Prompt:      initialResearcherPrompt,
-					Tools:       tools,
+					Name:                "initial-researcher",
+					Model:               aflow.CoreModel,
+					Outputs:             aflow.LLMOutputs[InitialResearchResult](),
+					MaxIterations:       100,
+					AllowPartialResults: true,
+					Instruction:         initialResearcherInstruction,
+					Prompt:              initialResearcherPrompt,
+					Tools:               tools,
 				},
 				&aflow.DoWhile{
 					MaxIterations: 10,
@@ -395,24 +422,27 @@ func init() {
 						&aflow.If{
 							Condition: "OracleFeedback",
 							Do: &aflow.LLMAgent{
-								Name:        "strategy-refiner",
-								Model:       aflow.DeepReasoningModel,
-								Reply:       "RefinedReproStrategy",
-								TaskType:    aflow.FormalReasoningTask,
-								Instruction: refinerInstruction,
-								Prompt:      refinerPrompt,
-								Tools:       tools,
+								Name:                "strategy-refiner",
+								Model:               aflow.CoreModel,
+								Reply:               "RefinedReproStrategy",
+								MaxIterations:       100,
+								AllowPartialResults: true,
+								Instruction:         refinerInstruction,
+								Prompt:              refinerPrompt,
+								Tools:               tools,
 							},
 						},
 						MergeStrategy,
 						&aflow.LLMAgent{
-							Name:        "repro-generator",
-							Model:       aflow.DeepReasoningModel,
-							Outputs:     aflow.ValidatedLLMOutputs[GeneratorResult, GeneratorValidationState](validateGeneratorOutputs),
-							TaskType:    aflow.FormalReasoningTask,
-							Instruction: generatorInstruction,
-							Prompt:      generatorPrompt,
-							Tools:       tools,
+							Name:  "repro-generator",
+							Model: aflow.CoreModel,
+							Outputs: aflow.ValidatedLLMOutputs[GeneratorResult, GeneratorValidationState](
+								validateGeneratorOutputs),
+							MaxIterations:       100,
+							AllowPartialResults: true,
+							Instruction:         generatorInstruction,
+							Prompt:              generatorPrompt,
+							Tools:               tools,
 						},
 						&aflow.DoWhile{
 							MaxIterations: 3,
@@ -423,13 +453,13 @@ func init() {
 								&aflow.If{
 									Condition: "CompilerError",
 									Do: &aflow.LLMAgent{
-										Name:        "repro-repairer",
-										Model:       aflow.DeepReasoningModel,
-										Reply:       "RepairedCandidateReproC",
-										TaskType:    aflow.FormalReasoningTask,
-										Instruction: repairerInstruction,
-										Prompt:      repairerPrompt,
-										Tools:       tools,
+										Name:          "repro-repairer",
+										Model:         aflow.CoreModel,
+										Reply:         "RepairedCandidateReproC",
+										MaxIterations: 50,
+										Instruction:   repairerInstruction,
+										Prompt:        repairerPrompt,
+										Tools:         tools,
 									},
 								},
 							),
@@ -438,11 +468,16 @@ func init() {
 						TruncateLog,
 						&aflow.LLMAgent{
 							Name:        "repro-oracle",
-							Model:       aflow.DeepReasoningModel,
+							Model:       aflow.CoreModel,
 							Outputs:     aflow.ValidatedLLMOutputs[OracleResult, OracleValidationState](validateOracleOutputs),
-							TaskType:    aflow.FormalReasoningTask,
 							Instruction: oracleInstruction,
 							Prompt:      oraclePrompt,
+							// The oracle only diagnoses an execution: it needs code access tools, but not the toolkit.
+							// Its verdict only steers the next attempt, so it reports a best-effort verdict
+							// instead of failing the whole workflow if it runs out of iterations.
+							Tools:               aflow.Tools(codeTools),
+							MaxIterations:       30,
+							AllowPartialResults: true,
 						},
 						LoopController,
 					),
@@ -457,6 +492,19 @@ const initialResearcherInstruction = `You are a security researcher with deep Li
 Your goal is to analyze a Linux kernel bug description and propose a strategy to reproduce it
 with a minimal, standalone C program for the strictly defensive purpose of verifying a bugfix.
 
+Report your findings using set-results with two fields:
+- BugExplanation: a concise technical root cause analysis of the bug against the checked-out source tree
+  (exact violated invariant, involved functions, structs, locks, lifecycles, and trigger conditions).
+  This is passed to downstream agents to avoid re-researching the root cause on later attempts.
+- InitialReproStrategy: concrete, actionable steps to trigger the bug from a minimal standalone C program
+  (required setup, syscalls, on-disk/netlink structures, concurrency or timing requirements).
+{{if .RootCauseAnalysis}}
+A previous root cause analysis of this bug is provided.
+Do NOT re-analyze the bug from scratch if this analysis is already accurate. Instead, use it as
+your starting point: verify its key claims against the checked-out source tree and the bug description,
+update any drifted line numbers or code details, correct anything inaccurate, record the verified
+analysis in BugExplanation, and focus on designing InitialReproStrategy.
+{{end}}
 === TOOL SELECTION GUIDELINES ===
 - When looking up C function or struct definitions, prefer {{.toolCodesearchDefinitionSource}}
   and {{.toolCodesearchStructLayout}} first.
@@ -468,15 +516,26 @@ with a minimal, standalone C program for the strictly defensive purpose of verif
 - Do NOT write long explanations. Keep your analysis and strategy proposal concise.
 - Do NOT assume that the target bug has already been fixed just because a git commit title
   or description mentions a similar bug or fix. Commit messages often reference related issues
-  or partial fixes. Proceed with proposing a reproduction strategy regardless of historical fix commits.`
+  or partial fixes. Proceed with proposing a reproduction strategy regardless of historical fix commits.
+- External user-space utilities (such as 'mkfs.*', 'ip', 'tc', 'modprobe') are NOT available in the VM.
+  If a filesystem image is required, use codesearch/read-file tools to inspect the kernel's superblock
+  validation logic (e.g., fill_super and UAPI on-disk headers) and specify how to construct a minimal
+  raw image directly in C.`
 
-const initialResearcherPrompt = `Bug Description: {{.BugDescription}}`
+const initialResearcherPrompt = `Bug Description: {{.BugDescription}}
+{{if .RootCauseAnalysis}}
+A previous root cause analysis of this bug concluded:
+
+{{.RootCauseAnalysis}}
+{{end}}`
 
 const refinerInstruction = `You are an expert in Linux kernel debugging.
 Refine the reproduction strategy based on feedback from previous attempts.
 Analyze the technical diagnosis provided in the oracle feedback and translate it into concrete,
 step-by-step instructions for the repro-generator on how to modify the code structure, alignments,
-offsets, or parameters of the candidate program.
+offsets, or parameters of the candidate program.{{if .BugExplanation}}
+Use the provided Root Cause Analysis as your technical reference instead of re-researching the bug
+from scratch, unless execution evidence contradicts it.{{end}}
 
 === TOOL SELECTION GUIDELINES ===
 - Prefer {{.toolCodesearchDefinitionSource}} and {{.toolCodesearchStructLayout}} first for symbol lookups.
@@ -486,9 +545,16 @@ offsets, or parameters of the candidate program.
 - Do NOT repeat searches for the same symbols or files. Use information you have already gathered.
 - Do NOT write long explanations. Keep your reasoning short and focused on actionable changes.
 - Do NOT assume a bug is fixed based on git commit history.
+- External user-space binaries (e.g., 'mkfs.gfs2', 'mkfs.btrfs', 'mkfs.*', 'ip', 'modprobe') do NOT
+  exist in the VM. Never propose calling external binaries; if a filesystem image is needed, inspect the
+  kernel's superblock validation code and specify the exact on-disk structs/magic bytes to write in C.
 - If you are stuck, try a different approach or proceed to generate a candidate reproducer.`
 
 const refinerPrompt = `Bug Description: {{.BugDescription}}
+{{if .BugExplanation}}
+Root Cause Analysis:
+{{.BugExplanation}}
+{{end}}
 Current Strategy: {{.CurrentReproStrategy}}
 Feedback: {{.OracleFeedback}}`
 
@@ -498,8 +564,11 @@ purpose of verifying a bugfix in an isolated environment.
 
 To ensure that we can diagnose why a program might fail to run on the test environment,
 you MUST include detailed logging and error checking in the generated C program:
-1. Use 'printf(...)' for all progress messages and error logs.
-2. Every system call (e.g., socket, bind, listen, connect, ioctl, send) must check for a failure return value.
+1. Call 'setvbuf(stdout, NULL, _IONBF, 0);' at the very beginning of 'main()' and use 'printf(...)'
+   for all progress messages and error logs so output is never lost if the program hangs or crashes.
+2. Every system call and file operation (e.g., socket, bind, listen, connect, ioctl, send, open, fopen)
+   must check for a failure return value. Never silently ignore a failed open/fopen or fall back to a
+   default device node without logging an error.
 3. If a call fails, it must print a specific error message including the function name
    and the error string (use strerror(errno)), and then exit with a non-zero status.
 4. The program must print a message after every successful major step.
@@ -516,13 +585,26 @@ you MUST include detailed logging and error checking in the generated C program:
    compilation tools, build files, or kernel development directories.
 7. Do NOT execute shell commands or run external binaries (e.g. by using
    functions like 'system()', 'popen()', or the 'exec' family such as
-   'execve()'). All environment checks, capability probings, and reproduction
-   steps must be performed directly using standard Linux system calls (such
-   as 'open', 'socket', 'ioctl', 'stat', etc.).
-8. When reproducing asynchronous kernel timeouts or warnings, always
-   include a sufficient delay (using sleep or similar) after deleting
-   or unregistering the device to allow the kernel's asynchronous
-   timeout to trigger before program exit.
+   'execve()' or 'execlp()'). Utilities like 'mkfs.*', 'mount', 'ip', and 'modprobe'
+   do NOT exist in the VM guest. All environment checks, capability probings,
+   filesystem image creation (writing raw superblock/on-disk structures to a file
+   or loop device), and reproduction steps must be performed directly in C using
+   standard Linux system calls.
+8. Respect standard VM kernel command-line limits: 'max_loop=32', 'nbds_max=32',
+   and 'dummy_hcd.num=32'. Always use low device indices in the range 0..31
+   (e.g., '/dev/loop0', 'nbd0') rather than high indices like 100 or 200.
+9. Include standard Linux UAPI headers (e.g., '<linux/nl80211.h>', '<linux/nbd.h>')
+   or verify exact enum/macro values using codesearch tools rather than guessing
+   integer constants in '#define' directives. If using 'race_toolkit.h', write
+   '#include "race_toolkit.h"' rather than copying its definitions inline.
+10. When reproducing asynchronous kernel timeouts or warnings, always
+    include a sufficient delay (using sleep or similar) after deleting
+    or unregistering the device to allow the kernel's asynchronous
+    timeout to trigger before program exit.
+11. Never write to kernel log or console devices (e.g. '/dev/kmsg', '/dev/console',
+    '/dev/tty*'), never trigger sysrq (e.g. '/proc/sysrq-trigger'), and never print
+    text that imitates a kernel crash, oops, BUG, WARNING, or sanitizer report.
+    Only trigger the genuine kernel bug through standard kernel interfaces.
 
 {{if not .CapabilitiesVerified}}
 === PHASE 1: CAPABILITY PROBING (GENERATION) ===
@@ -553,14 +635,14 @@ and improve it. Keep your reasoning steps short and focused on the next logical 
 const generatorPrompt = `Bug Description: {{.BugDescription}}
 Strategy: {{.CurrentReproStrategy}}
 
-{{if .RawCandidateReproC}}
+{{if .CurrentCandidateReproC}}
 Previous Reproducer Attempt:
-{{.RawCandidateReproC}}
+{{.CurrentCandidateReproC}}
 {{end}}
 
-{{if .OracleFeedback}}
-Execution Results & Debugging Feedback:
-{{.OracleFeedback}}
+{{if .LatestOracleFeedback}}
+Execution Results & Debugging Feedback for the Previous Attempt:
+{{.LatestOracleFeedback}}
 {{end}}`
 
 const oracleInstruction = `You are a security researcher with deep Linux kernel background.
@@ -572,11 +654,31 @@ Set 'TerminalError' to a descriptive error message ONLY if:
    that cannot be loaded, created, or bypassed by user-space C code edits in the VM guest.
 2. The target source files or functions described in the bug description do not exist in the checked-out codebase,
    meaning the codebase version is mismatched and the target code is absent.
+3. The bug description is NOT a runtime kernel bug (for example, it is a compile-time kernel build error or
+   a user-space Go runtime panic in syzkaller itself).
 
 === CRITICAL PROHIBITIONS ===
 - Do NOT classify a run as a terminal failure or assume a bug is fixed based on git log entries, commit titles,
   or commit messages. Reproducibility can ONLY be determined by executing reproducer candidates in the VM.
+- Do NOT set 'TerminalError' because an external user-space binary or command-line utility (e.g., 'mkfs.gfs2',
+  'mkfs.btrfs', 'mkfs.*', 'ip', 'tc', 'modprobe') is missing from the VM guest (ENOENT). Executing external
+  binaries is forbidden; instruct the strategy-refiner and repro-generator to perform the setup or construct
+  minimal on-disk filesystem structures directly in C.
 - Do NOT suggest C code strategies, repairs, or namespace bypasses when setting 'TerminalError'.
+- Note on Strace Output: strace is invoked with '-e !wait4,clock_nanosleep,nanosleep', so 'sleep()', 'usleep()',
+  'nanosleep()', 'clock_nanosleep()', and 'wait4()' calls executed by the C program are intentionally omitted
+  from Strace Output. In addition, middle lines of long logs are truncated ('... [truncated N lines] ...').
+  Always inspect the Executed C Program before concluding that the program exited without sleeping or waiting.
+- Review Previous Attempts Feedback before giving instructions so you do not contradict earlier findings or
+  re-recommend an approach that already failed or hung in a previous attempt.
+- Use the code access tools to verify kernel behavior, ioctl numbers, struct layouts and constants before
+  recommending them. Never quote such values from memory. Keep tool use focused: you only need to diagnose
+  this execution, not to re-research the whole bug.{{if .BugExplanation}}
+- Use the provided Root Cause Analysis to evaluate crash equivalence ('TitleMatches') and diagnose failed
+  reproduction attempts instead of re-researching the bug from scratch, while trusting actual execution
+  evidence if it contradicts the initial analysis.{{end}}
+- If you are asked to wrap up before finishing your analysis, set 'TitleMatches' only if the crash titles
+  match exactly, never set 'TerminalError', and describe the unverified parts in 'Feedback'.
 
 {{if .IsProbe}}
 === PHASE 1: CAPABILITY PROBING (EVALUATION) ===
@@ -602,9 +704,10 @@ Use this to guide your classification and feedback:
      set TitleMatches to false and explain the collision in 'Feedback'.
    - If they match exactly, set TitleMatches to true and provide a brief confirmation in 'Feedback'.
 2. If the execution was successful (exit 0) WITHOUT a crash (Reproduced is false):
-   - The reproduction attempt failed to trigger the bug. Analyze the console/strace output
-     to understand why the bug did not trigger (e.g., timing, input arguments, environment setup)
-     and provide feedback on how to improve the reproducer logic to trigger the crash.
+   - The reproduction attempt failed to trigger the bug. Analyze the executed C program and the
+     console/strace output to understand why the bug did not trigger (e.g., timing, input arguments,
+     silent error handling, environment setup) and provide feedback on how to improve the reproducer
+     logic to trigger the crash.
 
 Critical Diagnostic Rule for Reproduction Failures:
 If the reproduction attempt fails (e.g., a system call returns an error, or a
@@ -616,8 +719,20 @@ warning/error message appears in the console log), you MUST:
 {{end}}`
 
 const oraclePrompt = `Bug Description: {{.BugDescription}}
+{{if .BugExplanation}}
+Root Cause Analysis:
+{{.BugExplanation}}
+{{end}}
 IsProbe: {{.IsProbe}}
 Reproduced: {{.CandidateReproduced}}
+{{if .CurrentCandidateReproC}}
+Executed C Program:
+{{.CurrentCandidateReproC}}
+{{end}}
+{{if .OracleFeedback}}
+Previous Attempts Feedback:
+{{.OracleFeedback}}
+{{end}}
 Console Output: {{.TruncatedConsoleOutput}}
 Strace Output: {{.TruncatedStraceOutput}}
 Crash Report: {{.TruncatedCrashReport}}

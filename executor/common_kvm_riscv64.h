@@ -93,12 +93,6 @@ static inline int kvm_set_reg(int cpufd, unsigned long id, unsigned long value)
 	};
 	return ioctl(cpufd, KVM_SET_ONE_REG, &reg);
 }
-
-struct kvm_text {
-	uintptr_t type;
-	const void* text;
-	uintptr_t size;
-};
 #endif
 
 #if SYZ_EXECUTOR || __NR_syz_kvm_setup_cpu || __NR_syz_kvm_setup_syzos_vm
@@ -208,36 +202,6 @@ struct kvm_syz_vm {
 #endif
 
 #if SYZ_EXECUTOR || __NR_syz_kvm_setup_syzos_vm
-struct addr_size {
-	void* addr;
-	size_t size;
-};
-
-static struct addr_size alloc_guest_mem(struct addr_size* free, size_t size)
-{
-	struct addr_size ret = {.addr = NULL, .size = 0};
-
-	if (free->size < size)
-		return ret;
-	ret.addr = free->addr;
-	ret.size = size;
-	free->addr = (void*)((char*)free->addr + size);
-	free->size -= size;
-	return ret;
-}
-
-// Call KVM_SET_USER_MEMORY_REGION for the given pages.
-static void vm_set_user_memory_region(int vmfd, uint32 slot, uint32 flags, uint64 guest_phys_addr, uint64 memory_size, uint64 userspace_addr)
-{
-	struct kvm_userspace_memory_region memreg;
-	memreg.slot = slot;
-	memreg.flags = flags;
-	memreg.guest_phys_addr = guest_phys_addr;
-	memreg.memory_size = memory_size;
-	memreg.userspace_addr = userspace_addr;
-	ioctl(vmfd, KVM_SET_USER_MEMORY_REGION, &memreg);
-}
-
 #define AUIPC_OPCODE 0x17
 #define AUIPC_OPCODE_MASK 0x7f
 
@@ -247,6 +211,11 @@ static void vm_set_user_memory_region(int vmfd, uint32 slot, uint32 flags, uint6
 // The most common reason for using data relocaions is accessing global variables and constants.
 // Sometimes the compiler may choose to emit a read-only constant to zero-initialize a structure
 // or to generate a jump table for a switch statement.
+// TODO(glider): the guest code contains compressed (16-bit) instructions, so 32-bit instructions
+// may be only 2-byte aligned. Scanning 4-byte words misses AUIPC instructions at such addresses
+// and may report false positives on words that straddle two instructions. Walk the code in
+// 2-byte steps and use the low two bits of each halfword to determine the instruction length.
+// tools/check-syzos.sh performs a precise objdump-based check at build time in the meantime.
 static void validate_guest_code(void* mem, size_t size)
 {
 	uint32* insns = (uint32*)mem;
@@ -256,28 +225,8 @@ static void validate_guest_code(void* mem, size_t size)
 	}
 }
 
-static void install_syzos_code(void* host_mem, size_t mem_size)
-{
-	size_t size = (char*)&__stop_guest - (char*)&__start_guest;
-	if (size > mem_size)
-		fail("SYZOS size exceeds guest memory");
-	memcpy(host_mem, &__start_guest, size);
-	validate_guest_code(host_mem, size);
-}
-
-// Flags for mem_region.
-#define MEM_REGION_FLAG_USER_CODE (1 << 0)
-#define MEM_REGION_FLAG_DIRTY_LOG (1 << 1)
-#define MEM_REGION_FLAG_READONLY (1 << 2)
-#define MEM_REGION_FLAG_EXECUTOR_CODE (1 << 3)
+// RISC-V-specific flags for mem_region.
 #define MEM_REGION_FLAG_EXCEPTION_VEC (1 << 4)
-#define MEM_REGION_FLAG_NO_HOST_MEM (1 << 6)
-
-struct mem_region {
-	uint64 gpa;
-	int pages;
-	uint32 flags;
-};
 
 // SYZOS guest virtual memory layout (must be in sync with executor/kvm.h):
 static const struct mem_region syzos_mem_regions[] = {
@@ -301,7 +250,7 @@ static const struct mem_region syzos_mem_regions[] = {
     {RISCV64_ADDR_STACK_BASE, 1, 0},
 };
 
-static void setup_vm(int vmfd, struct kvm_syz_vm* vm)
+static int setup_vm(int vmfd, struct kvm_syz_vm* vm)
 {
 	struct addr_size allocator = {.addr = vm->host_mem, .size = vm->total_pages * KVM_PAGE_SIZE};
 	int slot = 0; // Slot numbers do not matter, they just have to be different.
@@ -320,16 +269,22 @@ static void setup_vm(int vmfd, struct kvm_syz_vm* vm)
 			vm->user_text = next.addr;
 		if (r->flags & MEM_REGION_FLAG_EXCEPTION_VEC)
 			memcpy(next.addr, (void*)guest_unexp_trap, MIN(KVM_PAGE_SIZE, (size_t)((char*)__stop_guest - (char*)guest_unexp_trap)));
-		if (r->flags & MEM_REGION_FLAG_EXECUTOR_CODE)
-			install_syzos_code(next.addr, next.size);
-		vm_set_user_memory_region(vmfd, slot++, flags, r->gpa, next.size, (uintptr_t)next.addr);
+		if (r->flags & MEM_REGION_FLAG_EXECUTOR_CODE) {
+			size_t syzos_size = install_syzos_code(next.addr, next.size);
+			validate_guest_code(next.addr, syzos_size);
+		}
+		if (vm_set_user_memory_region(vmfd, slot++, flags, r->gpa, next.size,
+					      (uintptr_t)next.addr))
+			return -1;
 	}
 
 	// Map the remaining pages at an unused address.
 	if (allocator.size > 0) {
 		struct addr_size next = alloc_guest_mem(&allocator, allocator.size);
-		vm_set_user_memory_region(vmfd, slot++, 0, 0, next.size, (uintptr_t)next.addr);
+		if (vm_set_user_memory_region(vmfd, slot++, 0, 0, next.size, (uintptr_t)next.addr))
+			return -1;
 	}
+	return 0;
 }
 
 static long syz_kvm_setup_syzos_vm(volatile long a0, volatile long a1)
@@ -339,7 +294,8 @@ static long syz_kvm_setup_syzos_vm(volatile long a0, volatile long a1)
 	struct kvm_syz_vm* ret = (struct kvm_syz_vm*)host_mem;
 	ret->host_mem = (void*)((uint64)host_mem + KVM_PAGE_SIZE);
 	ret->total_pages = KVM_GUEST_PAGES - 1;
-	setup_vm(vmfd, ret);
+	if (setup_vm(vmfd, ret))
+		return -1;
 	ret->vmfd = vmfd;
 	ret->next_cpu_id = 0;
 

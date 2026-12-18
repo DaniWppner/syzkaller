@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/syzkaller/pkg/cover/backend"
 	"github.com/google/syzkaller/pkg/osutil"
@@ -65,6 +64,7 @@ func ctorLinux(cfg *config) (reporterImpl, []string, error) {
 		vmlinux: vmlinux,
 		symbols: symbols,
 	}
+	ctx.ignores = append(ctx.ignores, linuxIgnores...)
 	ctx.consoleOutputRe = regexp.MustCompile(`(?:\<[0-9]+\>)?\[ *[0-9]+\.[0-9]+\](\[ *(?:C|T)[0-9]+\])? ?`)
 	ctx.taskContext = regexp.MustCompile(`\[ *T[0-9]+\]`)
 	ctx.cpuContext = regexp.MustCompile(`\[ *C[0-9]+\]`)
@@ -165,6 +165,12 @@ const contextConsole = "console"
 var linuxPanickedRe = regexp.MustCompile(`Kernel panic - not syncing`)
 var replayRe = regexp.MustCompile(`^\n[^\n]*\*\* replaying previous printk message \*\*`)
 var linuxFaultInjectionRe = []byte("FAULT_INJECTION: forcing a failure")
+
+// Ignore these strings when detecting crashes.
+var linuxIgnores = []*regexp.Regexp{
+	// p9_fd_create_unix and p9_fd_create_tcp print user-controlled socket paths/addresses.
+	regexp.MustCompile("p9_fd_create.*: problem connecting socket"),
+}
 
 func (ctx *linux) ContainsCrash(output []byte) bool {
 	return containsCrash(output, linuxOopses, ctx.ignores)
@@ -1043,16 +1049,26 @@ func (ctx *linux) getMaintainers(file string) (vcs.Recipients, error) {
 	if ctx.kernelDirs.Src == "" {
 		return nil, nil
 	}
-	return GetLinuxMaintainers(ctx.kernelDirs.Src, file)
+	var extraRO []string
+	if ctx.kernelDirs.BuildSrc != "" && ctx.kernelDirs.BuildSrc != ctx.kernelDirs.Src &&
+		osutil.IsExist(ctx.kernelDirs.BuildSrc) {
+		extraRO = append(extraRO, ctx.kernelDirs.BuildSrc)
+		extraRO = append(extraRO, vcs.GitAlternateDirs(ctx.kernelDirs.BuildSrc)...)
+	}
+	return getLinuxMaintainers(ctx.kernelDirs.Src, file, extraRO)
 }
 
 func GetLinuxMaintainers(kernelSrc, file string) (vcs.Recipients, error) {
-	mtrs, err := getMaintainersImpl(kernelSrc, file, false)
+	return getLinuxMaintainers(kernelSrc, file, nil)
+}
+
+func getLinuxMaintainers(kernelSrc, file string, extraRO []string) (vcs.Recipients, error) {
+	mtrs, err := getMaintainersImpl(kernelSrc, file, false, extraRO)
 	if err != nil {
 		return nil, err
 	}
 	if len(mtrs) <= 1 {
-		mtrs, err = getMaintainersImpl(kernelSrc, file, true)
+		mtrs, err = getMaintainersImpl(kernelSrc, file, true, extraRO)
 		if err != nil {
 			return nil, err
 		}
@@ -1060,19 +1076,14 @@ func GetLinuxMaintainers(kernelSrc, file string) (vcs.Recipients, error) {
 	return mtrs, nil
 }
 
-func getMaintainersImpl(kernelSrc, file string, blame bool) (vcs.Recipients, error) {
+func getMaintainersImpl(kernelSrc, file string, blame bool, extraRO []string) (vcs.Recipients, error) {
 	// See #1441 re --git-min-percent.
 	args := []string{"--git-min-percent=15"}
 	if blame {
 		args = append(args, "--git-blame")
 	}
 	args = append(args, "-f", file)
-	script := filepath.FromSlash("scripts/get_maintainer.pl")
-	output, err := osutil.RunCmd(time.Minute, kernelSrc, script, args...)
-	if err != nil {
-		return nil, err
-	}
-	return vcs.ParseMaintainersLinux(output), nil
+	return vcs.RunGetMaintainer(kernelSrc, nil, extraRO, args...)
 }
 
 func isCorrupted(title string, report []byte, format oopsFormat) (bool, string) {
@@ -1532,6 +1543,8 @@ var linuxStackParams = &stackParams{
 		"^complete$",
 		"wait_for_completion",
 		"^kv?free$",
+		"^vfree$",
+		"^free_percpu$",
 		"kfree_skb",
 		"readb$",
 		"readw$",
@@ -2200,15 +2213,18 @@ var linuxOopses = append([]*oops{
 		[]*regexp.Regexp{
 			compile("WARNING: /etc/ssh/moduli does not exist, using fixed modulus"), // printed by sshd
 			compile("WARNING: workqueue cpumask: online intersect > possible intersect"),
-			compile("WARNING: [Tt]he mand mount option"),
+			compile(`WARNING: [Tt]he mand\b`),
 			compile("WARNING: Unsupported flag value\\(s\\) of 0x%x in DT_FLAGS_1"), // printed when glibc is dumped
-			compile("WARNING: Unprivileged eBPF is enabled with eIBRS"),
+			// Several variants printed by arch/x86/kernel/cpu/bugs.c and arch/arm64/kernel/proton-pack.c.
+			compile("WARNING: Unprivileged eBPF is enabled"),
 			compile(`WARNING: fbcon: Driver '(.*)' missed to adjust virtual screen size (\((?:\d+)x(?:\d+) vs\. (?:\d+)x(?:\d+)\))`),
 			compile(`WARNING: See https.* for mitigation options.`),
 			compile(`WARNING: kernel not compiled with CPU_SRSO`),
 			compile(`EXT4-[Ff][Ss](?: \(.*\))?:`), // printed in __ext4_msg
 			compile(`(?i)warning: .* uses (deprecated v2 capabilities|wireless extensions)`),
 			compile(`XFS \(\w+\): WARNING`),
+			// Printed by md_run() when two members of an array are on the same disk.
+			compile(`WARNING: \S+ appears to be on the same physical disk as`),
 		},
 	},
 	{
@@ -2332,9 +2348,12 @@ var linuxOopses = append([]*oops{
 		[]byte("Unable to handle kernel"),
 		[]oopsFormat{
 			{
-				title: compile("Unable to handle kernel (paging request|NULL pointer dereference|access to user memory)"),
-				fmt:   "BUG: unable to handle kernel %[1]v in %[2]v",
-				alt:   []string{"bad-access in %[2]v"},
+				// Messages printed by arch/arm64/mm/fault.c (die_kernel_fault) and arm/riscv equivalents.
+				title: compile("Unable to handle kernel (paging request|NULL pointer dereference|access to user memory|" +
+					"write to read-only memory|execute from non-executable memory|read from unreadable memory|" +
+					"execution of user memory|access to hypervisor-protected memory)"),
+				fmt: "BUG: unable to handle kernel %[1]v in %[2]v",
+				alt: []string{"bad-access in %[2]v"},
 				stack: &stackFmt{
 					parts: []*regexp.Regexp{
 						linuxRipFrame,

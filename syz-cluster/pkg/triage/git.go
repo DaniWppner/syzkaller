@@ -6,7 +6,6 @@ package triage
 import (
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/google/syzkaller/pkg/debugtracer"
 	"github.com/google/syzkaller/pkg/vcs"
@@ -20,10 +19,8 @@ type GitTreeOps struct {
 func NewGitTreeOps(dir string, sandbox bool) (*GitTreeOps, error) {
 	ops := &GitTreeOps{
 		Git: &vcs.Git{
-			Dir: dir,
-			// TODO: why doesn't sandbox=true work normally under go tests?
+			Dir:     dir,
 			Sandbox: sandbox,
-			Env:     os.Environ(),
 		},
 	}
 	err := ops.Reset()

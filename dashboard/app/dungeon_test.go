@@ -4,9 +4,11 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,7 +30,7 @@ func TestHashEmailID(t *testing.T) {
 }
 
 func TestProcessPlayers(t *testing.T) {
-	now := time.Now()
+	now := time.Date(2026, time.October, 29, 12, 0, 0, 0, time.UTC)
 
 	bug1 := &Bug{
 		NumCrashes: 1500, // Dragon Slayer.
@@ -42,7 +44,7 @@ func TestProcessPlayers(t *testing.T) {
 		HasCRepro:   true,
 		HasSyzRepro: true,
 		FirstTime:   now,
-		FixTime:     now.Add(24 * 2 * time.Hour), // 2 days -> Windwalker
+		FixTime:     now.Add(24 * 2 * time.Hour), // 2 days -> Windwalker, Oct 31 -> Harvest Reaper
 	}
 
 	bugDays := map[*Bug]int{
@@ -88,10 +90,13 @@ func TestProcessPlayers(t *testing.T) {
 	// Verify Hero 1 badges.
 	badges := make(map[string]bool)
 	for _, b := range hero1.Badges {
+		assert.NotEmpty(t, b.Desc)
 		badges[b.Name] = true
 	}
 
-	expectedBadges := []string{"Dragon Vanquisher", "Necromancer", "Diviner", "Windwalker", "Sealer"}
+	expectedBadges := []string{
+		"Dragon Vanquisher", "Necromancer", "Diviner", "Windwalker", "Sealer", "Harvest Reaper",
+	}
 	for _, eb := range expectedBadges {
 		require.True(t, badges[eb])
 	}
@@ -99,9 +104,26 @@ func TestProcessPlayers(t *testing.T) {
 	// Verify Hero 2 badges (Hydra Hunter).
 	badges2 := make(map[string]bool)
 	for _, b := range hero2.Badges {
+		assert.NotEmpty(t, b.Desc)
 		badges2[b.Name] = true
 	}
 	require.True(t, badges2["Hydra Hunter"])
+
+	// Verify Kingdom and KingdomID survive JSON cache round-trip + rebuildMaps().
+	page := uiDungeonPage{
+		HeroesAll: players,
+	}
+	encoded, err := json.Marshal(&page)
+	require.NoError(t, err)
+	var cachedPage uiDungeonPage
+	require.NoError(t, json.Unmarshal(encoded, &cachedPage))
+	cachedPage.rebuildMaps()
+
+	cachedHero1 := cachedPage.HeroMapAll[hero1.ID]
+	require.NotNil(t, cachedHero1)
+	assert.Equal(t, "The Independent Mercenaries", cachedHero1.Kingdom)
+	assert.Equal(t, hashEmailID("The Independent Mercenaries"), cachedHero1.KingdomID)
+	assert.Equal(t, hero1.Badges, cachedHero1.Badges)
 
 	// Verify Attribute scaling.
 	// Hero 1 Str raw = 1500 -> int(3 + 4*log10(1500)) = int(3 + 4*3.176) = 15

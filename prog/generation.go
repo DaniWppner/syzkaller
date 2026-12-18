@@ -5,6 +5,8 @@ package prog
 
 import (
 	"math/rand"
+
+	"github.com/google/uuid"
 )
 
 // Generate generates a random program with ncalls calls.
@@ -12,6 +14,7 @@ import (
 func (target *Target) Generate(rs rand.Source, ncalls int, ct *ChoiceTable) *Prog {
 	p := &Prog{
 		Target: target,
+		UUID:   uuid.New(),
 	}
 	r := newRand(target, rs)
 	s := newState(target, ct, nil)

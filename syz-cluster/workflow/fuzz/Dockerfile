@@ -10,7 +10,7 @@ FROM ${IMAGE_PREFIX}syz-cluster-build:${IMAGE_TAG} AS builder
 # Regular setup (SMOKE_TEST=0)
 FROM debian:bookworm AS setup-0
 RUN apt-get update && \
-    apt-get install -y qemu-system openssh-client curl cpp gcc git
+    apt-get install -y qemu-system openssh-client curl cpp gcc git bubblewrap socat
 
 # Install clang tools.
 RUN apt-get install -y -q gnupg software-properties-common apt-transport-https
@@ -35,5 +35,6 @@ RUN git config --system --add safe.directory '*'
 
 COPY --from=builder /build/bin/ /syzkaller/bin/
 COPY --from=builder /build/syz-cluster/bin/fuzz-action /bin/fuzz-action
+COPY sys/linux/test /syzkaller/sys/linux/test
 
 ENTRYPOINT ["/bin/fuzz-action"]

@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/syzkaller/pkg/ifuzz"
 	"github.com/google/syzkaller/pkg/image"
+	"github.com/google/uuid"
 )
 
 const (
@@ -43,6 +44,8 @@ type randGen struct {
 	genKFuzzTest          bool
 	recDepth              map[Type]int
 	genDefaultResource    bool
+	// Corpus programs that resourceCentric took resources from; consumed by the mutator.
+	resourceDonors []uuid.UUID
 }
 
 func newRand(target *Target, rs rand.Source) *randGen {
@@ -371,7 +374,7 @@ func (r *randGen) randString(s *state, t *BufferType) []byte {
 }
 
 func (r *randGen) allocAddr(s *state, typ Type, dir Dir, size uint64, data Arg) *PointerArg {
-	return MakePointerArg(typ, dir, s.ma.alloc(r, size, data.Type().Alignment()), data)
+	return MakePointerArg(typ, dir, s.ma.alloc(size, data.Type().Alignment()), data)
 }
 
 func (r *randGen) allocVMA(s *state, typ Type, dir Dir, numPages uint64) *PointerArg {
@@ -673,6 +676,7 @@ func (r *randGen) generateParticularCallUnsafe(s *state, meta *Syscall) (calls [
 func (target *Target) GenerateAllSyzProg(rs rand.Source, ct *ChoiceTable) *Prog {
 	p := &Prog{
 		Target: target,
+		UUID:   uuid.New(),
 	}
 	r := newRand(target, rs)
 	s := newState(target, ct, nil)
@@ -713,6 +717,7 @@ func (target *Target) GenSampleProg(meta *Syscall, rs rand.Source, ct *ChoiceTab
 	s := newState(target, ct, nil)
 	p := &Prog{
 		Target: target,
+		UUID:   uuid.New(),
 	}
 	for _, c := range r.generateParticularCallUnsafe(s, meta) {
 		s.analyze(c)
@@ -1013,7 +1018,7 @@ func (r *randGen) existingResource(s *state, res *ResourceType, dir Dir) Arg {
 
 // Finds a compatible resource with the type `t` and the calls that initialize that resource.
 func (r *randGen) resourceCentric(s *state, t *ResourceType, dir Dir) (arg Arg, calls []*Call) {
-	var p *Prog
+	var p, donor *Prog
 	var resource *ResultArg
 	for _, idx := range r.Perm(len(s.corpus)) {
 		corpusProg := s.corpus[idx]
@@ -1024,6 +1029,7 @@ func (r *randGen) resourceCentric(s *state, t *ResourceType, dir Dir) (arg Arg, 
 		argMap := make(map[*ResultArg]*ResultArg)
 		p = corpusProg.cloneWithMap(argMap)
 		resource = argMap[resources[r.Intn(len(resources))]]
+		donor = corpusProg
 		break
 	}
 
@@ -1031,6 +1037,7 @@ func (r *randGen) resourceCentric(s *state, t *ResourceType, dir Dir) (arg Arg, 
 	if resource == nil {
 		return nil, nil
 	}
+	r.resourceDonors = append(r.resourceDonors, donor.UUID)
 
 	// Set that stores the resources that appear in the same calls with the selected resource.
 	relatedRes := map[*ResultArg]bool{resource: true}
@@ -1058,13 +1065,11 @@ func (r *randGen) resourceCentric(s *state, t *ResourceType, dir Dir) (arg Arg, 
 		}
 	}
 
-	// Selects a biased random length of the returned calls (more calls could offer more
-	// interesting programs). The values returned (n = len(calls): n, n-1, ..., 2.
-	biasedLen := 2 + r.biasedRand(len(calls)-1, 10)
-
-	// Removes the references that are not used anymore.
-	for i := biasedLen; i < len(calls); i++ {
-		p.RemoveCall(i)
+	// TODO: consider trimming some of the trailing calls to keep programs smaller.
+	// The call that produces the resource (and everything before it) must be kept,
+	// but it's unclear which of the following calls the new call depends on.
+	for _, c := range p.Calls {
+		s.relocateCall(c)
 	}
 
 	return MakeResultArg(t, dir, resource, 0), p.Calls

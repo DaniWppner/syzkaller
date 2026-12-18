@@ -65,7 +65,6 @@ type Tool struct {
 // GenerateConfig contains parameters for content generation.
 type GenerateConfig struct {
 	SystemInstruction *Message      `json:"systemInstruction,omitempty"`
-	Temperature       *float32      `json:"temperature,omitempty"`
 	Tools             []*Tool       `json:"tools,omitempty"`
 	ThinkingLevel     ThinkingLevel `json:"thinkingLevel,omitempty"`
 	IncludeThoughts   bool          `json:"includeThoughts,omitempty"`
@@ -119,7 +118,9 @@ type Provider interface {
 	Client(ctx context.Context) (Client, error)
 	// Models returns a list of model names supported by this provider.
 	Models(ctx context.Context) ([]string, error)
-	// DefaultModel returns the provider-specific model name for a given category.
+	// ResolveModels returns the provider-specific models for the category in the order of preference.
+	// An agent uses the first one, and falls back to the next one only if a model
+	// blocks its request (see BlockedError).
 	ResolveModels(category ModelCategory) []string
 	// Close cleans up the provider's resources.
 	Close() error
@@ -156,6 +157,20 @@ func BackoffDuration(try int, baseDelay time.Duration) time.Duration {
 	return backoff
 }
 
+// TimeoutError indicates that the model did not reply in time and the request was aborted.
+// Unlike with RetryError, the same request is likely to time out again if it is repeated as is.
+type TimeoutError struct {
+	Err error
+}
+
+func (e *TimeoutError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *TimeoutError) Unwrap() error {
+	return e.Err
+}
+
 // OutputTokenOverflowError indicates that the model reached its output token limit.
 type OutputTokenOverflowError struct {
 	Err error
@@ -179,5 +194,18 @@ func (e *InputTokenOverflowError) Error() string {
 }
 
 func (e *InputTokenOverflowError) Unwrap() error {
+	return e.Err
+}
+
+// BlockedError indicates that the request or response was blocked by safety filters or guardrails.
+type BlockedError struct {
+	Err error
+}
+
+func (e *BlockedError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *BlockedError) Unwrap() error {
 	return e.Err
 }

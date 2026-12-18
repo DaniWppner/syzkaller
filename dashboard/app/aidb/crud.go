@@ -6,6 +6,7 @@ package aidb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -33,6 +34,7 @@ const (
 
 var ErrNotFound = errors.New("entity not found")
 var ErrDuplicateComment = errors.New("duplicate job comment")
+var ErrDuplicateJob = errors.New("the same job is already queued")
 
 type ErrCannotUpstream struct {
 	Reason string
@@ -136,6 +138,8 @@ func LoadAgent(ctx context.Context, agentName string) (*Agent, error) {
 	})
 }
 
+// CreateJob adds the job to the queue and returns its ID.
+// If the same job is already queued (see queuedJobID), it returns ID of the queued job and ErrDuplicateJob.
 func CreateJob(ctx context.Context, job *Job) (string, error) {
 	job.ID = uuid.NewString()
 	job.Created = TimeNow(ctx)
@@ -143,12 +147,48 @@ func CreateJob(ctx context.Context, job *Job) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	mut, err := spanner.InsertStruct("Jobs", job)
-	if err != nil {
+	id := job.ID
+	_, err = client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		queued, err := queuedJobID(ctx, txn, job)
+		if err != nil {
+			return err
+		}
+		if queued != "" {
+			id = queued
+			return ErrDuplicateJob
+		}
+		mut, err := spanner.InsertStruct("Jobs", job)
+		if err != nil {
+			return err
+		}
+		return txn.BufferWrite([]*spanner.Mutation{mut})
+	})
+	return id, err
+}
+
+// queuedJobID returns ID of a not yet started job of the same workflow for the same bug (if any).
+// Such a job would do the same work again, so there is no point in queueing one more.
+// Job arguments are not compared. Jobs that are not associated with a bug are never duplicates.
+func queuedJobID(ctx context.Context, txn dbQuerier, job *Job) (string, error) {
+	if job.BugID.StringVal == "" {
+		return "", nil
+	}
+	row, err := readRow[struct{ ID string }](ctx, txn, spanner.Statement{
+		// The query runs in read-write transactions, so force the index that reads (and locks)
+		// only jobs of the bug. Otherwise it may lock all unfinished jobs of the workflow.
+		SQL: `SELECT ID FROM Jobs@{FORCE_INDEX=JobsBugIDCreated}
+			WHERE BugID = @bugID AND Workflow = @workflow
+			AND Started IS NULL AND Finished IS NULL
+			LIMIT 1`,
+		Params: map[string]any{
+			"bugID":    job.BugID.StringVal,
+			"workflow": job.Workflow,
+		},
+	})
+	if err != nil || row == nil {
 		return "", err
 	}
-	_, err = client.Apply(ctx, []*spanner.Mutation{mut})
-	return job.ID, err
+	return row.ID, nil
 }
 
 func startJob(ctx context.Context, req *dashapi.AIJobPollReq, job *Job) (*spanner.Mutation, error) {
@@ -173,6 +213,8 @@ func cloneJob(ctx context.Context, orig *Job) *Job {
 	}
 }
 
+// RestartJob queues a copy of the job and returns ID of the copy.
+// If the same job is already queued (see queuedJobID), it returns ID of the queued job and ErrDuplicateJob.
 func RestartJob(ctx context.Context, jobID string) (string, error) {
 	client, err := dbClient(ctx)
 	if err != nil {
@@ -180,6 +222,8 @@ func RestartJob(ctx context.Context, jobID string) (string, error) {
 	}
 	var newJobID string
 	_, err = client.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		// Don't return the ID from previous transaction commit attempts.
+		newJobID = ""
 		iter := txn.Query(ctx, spanner.Statement{
 			SQL:    selectJobs() + `WHERE ID = @id`,
 			Params: map[string]any{"id": jobID},
@@ -193,6 +237,14 @@ func RestartJob(ctx context.Context, jobID string) (string, error) {
 			return ErrNotFound
 		}
 		orig := jobs[0]
+		queued, err := queuedJobID(ctx, txn, orig)
+		if err != nil {
+			return err
+		}
+		if queued != "" {
+			newJobID = queued
+			return ErrDuplicateJob
+		}
 		newJob := cloneJob(ctx, orig)
 		newJobID = newJob.ID
 		mut, err := spanner.InsertStruct("Jobs", newJob)
@@ -421,28 +473,31 @@ func LoadFinishedReproCJobs(ctx context.Context, since time.Time) ([]*Job, error
 	})
 }
 
-// CountJobsSince returns the number of jobs of the specified workflow type
-// created on or after since in the given namespace.
-func CountJobsSince(ctx context.Context, ns string, typ ai.WorkflowType, since time.Time) (int64, error) {
+// CountUnfinishedJobs returns the number of queued and running jobs per workflow type.
+// The age of jobs does not matter: a job that is never finished is counted forever.
+func CountUnfinishedJobs(ctx context.Context, ns string) (map[ai.WorkflowType]int64, error) {
 	type countResult struct {
+		Type  ai.WorkflowType
 		Count int64
 	}
-	res, err := selectOne[countResult](ctx, spanner.Statement{
-		SQL: `SELECT COUNT(1) AS Count
+	rows, err := selectAll[countResult](ctx, spanner.Statement{
+		SQL: `SELECT Type, COUNT(1) AS Count
 		FROM Jobs
 		WHERE Namespace = @ns
-		  AND Type = @type
-		  AND Created >= @since`,
+		  AND Finished IS NULL
+		GROUP BY Type`,
 		Params: map[string]any{
-			"ns":    ns,
-			"type":  string(typ),
-			"since": since,
+			"ns": ns,
 		},
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return res.Count, nil
+	counts := make(map[ai.WorkflowType]int64, len(rows))
+	for _, row := range rows {
+		counts[row.Type] = row.Count
+	}
+	return counts, nil
 }
 
 func LoadBugIDsWithPendingPatch(ctx context.Context, ns string, workflows []ai.WorkflowType) ([]string, error) {
@@ -477,6 +532,76 @@ func LoadBugIDsWithPendingPatch(ctx context.Context, ns string, workflows []ai.W
 		ret = append(ret, item.BugID)
 	}
 	return ret, nil
+}
+
+// PatchJob is a brief summary of a patching or a patch iteration job, see LoadPatchJobs.
+type PatchJob struct {
+	ID    string
+	BugID string
+	Type  ai.WorkflowType
+	// The report that a patch iteration job addresses the comments on.
+	ParentReportingID spanner.NullString
+	Finished          spanner.NullTime
+	Correct           spanner.NullBool
+	// Whether the job has succeeded and produced a patch.
+	HasPatch bool
+	// The time of the last comment on the reports of the job, not counting our own emails.
+	LastComment spanner.NullTime
+	// The time of the last requests to hold the bug while the patch is under review,
+	// and to stop holding it (see ActionHold and ActionUnhold).
+	Held   spanner.NullTime
+	Unheld spanner.NullTime
+}
+
+// LoadPatchJobs returns all patching and patch iteration jobs (sorted from the newest to the oldest one)
+// of the bugs of the namespace whose patches have seen any activity (new jobs, reports, comments,
+// or commands) since the given time, and all reports of these jobs.
+func LoadPatchJobs(ctx context.Context, ns string, since time.Time) ([]*PatchJob, []*JobReporting, error) {
+	const activeBugs = `SELECT Active.BugID FROM Jobs AS Active
+		WHERE Active.Namespace = @ns AND Active.Type IN UNNEST(@types) AND Active.BugID IS NOT NULL AND (
+			Active.Created >= @since OR Active.Finished >= @since
+			OR EXISTS(SELECT 1 FROM Journal WHERE Journal.JobID = Active.ID AND Journal.Date >= @since)
+			OR EXISTS(SELECT 1 FROM JobReporting
+				WHERE JobReporting.JobID = Active.ID AND JobReporting.ReportedAt >= @since)
+			OR EXISTS(SELECT 1 FROM JobComments JOIN JobReporting ON JobComments.ReportingID = JobReporting.ID
+				WHERE JobReporting.JobID = Active.ID AND JobComments.Date >= @since))`
+	const jobsFilter = `Namespace = @ns AND Type IN UNNEST(@types) AND BugID IN (` + activeBugs + `)`
+	params := map[string]any{
+		"ns":    ns,
+		"types": []string{string(ai.WorkflowPatching), string(ai.WorkflowPatchIteration)},
+		"since": since,
+	}
+	jobs, err := selectAll[PatchJob](ctx, spanner.Statement{
+		SQL: `SELECT ID, BugID, Type, ParentReportingID, Finished, Correct,
+				Finished IS NOT NULL AND Error = '' AND IFNULL(JSON_VALUE(Results, '$.PatchDiff'), '') != '' AS HasPatch,
+				(SELECT MAX(JobComments.Date) FROM JobComments
+					JOIN JobReporting ON JobComments.ReportingID = JobReporting.ID
+					WHERE JobReporting.JobID = Jobs.ID AND JobComments.OwnEmail IS NOT TRUE) AS LastComment,
+				` + lastJournalDate(ActionHold) + ` AS Held, ` + lastJournalDate(ActionUnhold) + ` AS Unheld
+			FROM Jobs WHERE ` + jobsFilter + ` ORDER BY Created DESC`,
+		Params: params,
+	})
+	if err != nil || len(jobs) == 0 {
+		return nil, nil, err
+	}
+	jobIDs := make([]string, len(jobs))
+	for i, job := range jobs {
+		jobIDs[i] = job.ID
+	}
+	reports, err := selectAll[JobReporting](ctx, spanner.Statement{
+		SQL:    selectJobReporting() + `WHERE JobID IN UNNEST(@jobIDs)`,
+		Params: map[string]any{"jobIDs": jobIDs},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return jobs, reports, nil
+}
+
+// lastJournalDate is a subquery for the time when the action was last successfully applied to a job.
+func lastJournalDate(action string) string {
+	return `(SELECT MAX(Date) FROM Journal
+		WHERE Journal.JobID = Jobs.ID AND Journal.Action = '` + action + `' AND Journal.Error IS NULL)`
 }
 
 func LoadBugJobReportings(ctx context.Context, bugID string) ([]*JobReporting, error) {
@@ -882,7 +1007,7 @@ func UnrejectReportCommand(ctx context.Context, args UnrejectReportArgs) error {
 	return nil
 }
 
-type LogCommandErrorArgs struct {
+type LogCommandArgs struct {
 	JobID         string
 	ReportingID   string
 	CommandSource string
@@ -892,7 +1017,9 @@ type LogCommandErrorArgs struct {
 	Error         string
 }
 
-func LogCommandError(ctx context.Context, args LogCommandErrorArgs) error {
+// LogCommand adds a journal record about a command that has no other effect on the database:
+// a failed one (Error is set), or the one that only needs to be remembered.
+func LogCommand(ctx context.Context, args LogCommandArgs) error {
 	client, err := dbClient(ctx)
 	if err != nil {
 		return err
@@ -1101,6 +1228,11 @@ func CreatePatchIterationJob(ctx context.Context, reportingID string, replyToCom
 		}
 
 		extractBaseCommitArgs(parentJob, argsMap)
+		recipients, err := currentRecipients(parentJob, reporting)
+		if err != nil {
+			return err
+		}
+		argsMap["BaseRecipients"] = recipients
 		argsMap["TargetCommentIDs"] = commentIDs
 		argsMap["ReplyToComments"] = replyToComments
 
@@ -1260,11 +1392,21 @@ func markCommentsProcessedTx(txn *spanner.ReadWriteTransaction, ids []string) er
 	return txn.BufferWrite(mutations)
 }
 
-// IterationJobDone finalizes an iteration job and creates a new reporting row if needed.
-// TODO: We pass isReplyAllowed callback to avoid a circular package dependency between aidb and package main.
-func IterationJobDone(ctx context.Context, jobID string, commentIDs []string,
-	parentReportingID string, hasPatch, hasReplies bool,
-	isReplyAllowed func(ns, stage string) bool) error {
+type IterationJobDoneArgs struct {
+	JobID             string
+	ParentReportingID string
+	CommentIDs        []string
+	HasPatch          bool
+	ReplyToIDs        []string
+	// To/Cc changes requested by reviewers (see JobReporting.RecordCcChanges).
+	AddedCc   []string
+	RemovedCc []string
+	// TODO: We pass IsReplyAllowed callback to avoid a circular package dependency between aidb and package main.
+	IsReplyAllowed func(ns, stage string) bool
+}
+
+// IterationJobDone finalizes an iteration job and creates new reporting rows if needed.
+func IterationJobDone(ctx context.Context, args IterationJobDoneArgs) error {
 	client, err := dbClient(ctx)
 	if err != nil {
 		return err
@@ -1273,7 +1415,7 @@ func IterationJobDone(ctx context.Context, jobID string, commentIDs []string,
 		// 1. Load parent reporting to get CreatedAt, JobID, Stage, and Source.
 		stmt := spanner.Statement{
 			SQL:    selectJobReporting() + ` WHERE ID = @id`,
-			Params: map[string]any{"id": parentReportingID},
+			Params: map[string]any{"id": args.ParentReportingID},
 		}
 		parentRep, err := readRow[JobReporting](ctx, tx, stmt)
 		if err != nil {
@@ -1287,7 +1429,7 @@ func IterationJobDone(ctx context.Context, jobID string, commentIDs []string,
 		if parentRep.Version.Valid {
 			nextVersion = int(parentRep.Version.Int64)
 		}
-		if hasPatch {
+		if args.HasPatch {
 			nextVersion++
 		}
 
@@ -1309,44 +1451,66 @@ func IterationJobDone(ctx context.Context, jobID string, commentIDs []string,
 		if err != nil {
 			return err
 		}
+		if err := markCommentsProcessedTx(tx, args.CommentIDs); err != nil {
+			return err
+		}
 		if !newest {
-			// A newer reporting exists! Abort results but mark comments processed.
-			if err := markCommentsProcessedTx(tx, commentIDs); err != nil {
-				return err
-			}
-			return nil // Commit comment updates, skip reporting.
+			// A newer reporting exists! Commit comment updates, skip reporting.
+			return nil
 		}
 
-		if err := markCommentsProcessedTx(tx, commentIDs); err != nil {
-			return err
+		var mutations []*spanner.Mutation
+		if len(args.AddedCc) != 0 || len(args.RemovedCc) != 0 {
+			// Record the changes on the parent reporting (this also covers reply-only jobs),
+			// new reportings inherit them below.
+			parentRep.RecordCcChanges(args.AddedCc, args.RemovedCc)
+			mutations = append(mutations, spanner.Update("JobReporting",
+				[]string{"ID", "AddedCcList", "RemovedCcList"},
+				[]any{parentRep.ID, parentRep.AddedCcList, parentRep.RemovedCcList}))
 		}
 
 		// If the job didn't generate a patch or replies (or replying is disabled for this stage),
 		// we don't need to report it externally.
 		replyAllowed := true
-		if isReplyAllowed != nil {
-			replyAllowed = isReplyAllowed(parentJob.Namespace, parentRep.Stage)
+		if args.IsReplyAllowed != nil {
+			replyAllowed = args.IsReplyAllowed(parentJob.Namespace, parentRep.Stage)
 		}
-		if !hasPatch && (!hasReplies || !replyAllowed) {
-			return nil
-		}
-
-		reporting := &JobReporting{
-			ID:           uuid.NewString(),
-			JobID:        jobID,
-			Stage:        parentRep.Stage,
-			Source:       parentRep.Source,
-			Version:      spanner.NullInt64{Int64: int64(nextVersion), Valid: true},
-			UpstreamedBy: parentRep.UpstreamedBy,
-			ExtraCcList:  parentRep.ExtraCcList,
-			CreatedAt:    TimeNow(ctx),
+		if !replyAllowed {
+			args.ReplyToIDs = nil
 		}
 
-		mut, err := spanner.InsertStruct("JobReporting", reporting)
-		if err != nil {
-			return err
+		var inReplyTos []string
+		if args.HasPatch {
+			inReplyTos = append(inReplyTos, "")
 		}
-		return tx.BufferWrite([]*spanner.Mutation{mut})
+		inReplyTos = append(inReplyTos, args.ReplyToIDs...)
+
+		now := TimeNow(ctx)
+		for _, inReplyTo := range inReplyTos {
+			var version spanner.NullInt64
+			if inReplyTo == "" {
+				version = spanner.NullInt64{Int64: int64(nextVersion), Valid: true}
+			}
+			reporting := &JobReporting{
+				ID:            uuid.NewString(),
+				JobID:         args.JobID,
+				Stage:         parentRep.Stage,
+				Source:        parentRep.Source,
+				InReplyTo:     inReplyTo,
+				Version:       version,
+				UpstreamedBy:  parentRep.UpstreamedBy,
+				ExtraCcList:   parentRep.ExtraCcList,
+				AddedCcList:   parentRep.AddedCcList,
+				RemovedCcList: parentRep.RemovedCcList,
+				CreatedAt:     now,
+			}
+			mut, err := spanner.InsertStruct("JobReporting", reporting)
+			if err != nil {
+				return err
+			}
+			mutations = append(mutations, mut)
+		}
+		return tx.BufferWrite(mutations)
 	})
 	return err
 }
@@ -1540,6 +1704,26 @@ func readRow[T any](ctx context.Context, txn dbQuerier, stmt spanner.Statement) 
 	iter := txn.Query(ctx, stmt)
 	defer iter.Stop()
 	return pkgspanner.ReadRow[T](iter)
+}
+
+// currentRecipients returns the current To/Cc recipients of the patch reported by the reporting.
+func currentRecipients(job *Job, reporting *JobReporting) ([]ai.Recipient, error) {
+	// Recipients is a list of structs, so it's easier to parse it from JSON than from the untyped map.
+	// The job may be either a patching or a patch-iteration job, so parse only the field
+	// that's common to ai.PatchingOutputs and ai.PatchIterationOutputs.
+	var res struct {
+		Recipients []ai.Recipient
+	}
+	if job.Results.Valid {
+		data, err := json.Marshal(job.Results.Value)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(data, &res); err != nil {
+			return nil, fmt.Errorf("failed to parse job %v results: %w", job.ID, err)
+		}
+	}
+	return reporting.CurrentRecipients(appendCcRecipients(res.Recipients, reporting.ExtraCcList)), nil
 }
 
 func extractBaseCommitArgs(job *Job, argsMap map[string]any) {

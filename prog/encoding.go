@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/syzkaller/pkg/image"
+	"github.com/google/uuid"
 )
 
 // String generates a very compact program description (mostly for debug output).
@@ -306,6 +307,7 @@ func (target *Target) Deserialize(data []byte, mode DeserializeMode) (*Prog, err
 			return nil, err
 		}
 	}
+	prog.UUID = uuid.New()
 	return prog, nil
 }
 
@@ -1160,7 +1162,7 @@ func (p *parser) fixupAutos(prog *Prog) {
 				_ = s
 			case *PtrType:
 				a := arg.(*PointerArg)
-				a.Address = s.ma.alloc(nil, a.Res.Size(), a.Res.Type().Alignment())
+				a.Address = s.ma.alloc(a.Res.Size(), a.Res.Type().Alignment())
 			case *CsumType:
 				// Checksums are computed at runtime, no need to fixup.
 			default:

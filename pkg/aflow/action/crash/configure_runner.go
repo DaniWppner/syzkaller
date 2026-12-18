@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/google/syzkaller/pkg/aflow"
-	"github.com/google/syzkaller/pkg/log"
 )
 
 var ActionConfigureRunner = aflow.NewFuncAction("configure-runner", configureRunnerAction)
@@ -38,15 +37,14 @@ func configureRunnerAction(ctx *aflow.Context, args ConfigureRunnerArgs) (Config
 	}
 
 	targetCfg := TargetConfig{
-		TargetArch:   args.TargetArch,
-		TargetVMArch: args.TargetVMArch,
-		Syzkaller:    args.Syzkaller,
-		Image:        args.Image,
-		Type:         args.Type,
-		VM:           args.VM,
-		KernelSrc:    args.KernelSrc,
-		KernelObj:    args.KernelObj,
-		Snapshot:     args.Snapshot,
+		Target:    Target{TargetOS: args.TargetOS, TargetArch: args.TargetArch, TargetVMArch: args.TargetVMArch},
+		Syzkaller: args.Syzkaller,
+		Image:     args.Image,
+		Type:      args.Type,
+		VM:        args.VM,
+		KernelSrc: args.KernelSrc,
+		KernelObj: args.KernelObj,
+		Snapshot:  args.Snapshot,
 	}
 
 	if err := targetCfg.Validate(); err != nil {
@@ -65,7 +63,7 @@ func configureRunnerAction(ctx *aflow.Context, args ConfigureRunnerArgs) (Config
 		return ConfigureRunnerResult{}, aflow.FlowError(fmt.Errorf("RunnerManager init failed: %w", err))
 	}
 
-	log.Logf(1, "aflow: RunnerManager configured and background VM boot started successfully")
+	ctx.Logf(1, "aflow: RunnerManager configured and background VM boot started successfully")
 	return ConfigureRunnerResult{
 		EnvironmentPrompt: formatEnvironment(args),
 	}, nil

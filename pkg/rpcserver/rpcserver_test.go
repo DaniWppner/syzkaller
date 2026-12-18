@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/google/syzkaller/pkg/csource"
 	"github.com/google/syzkaller/pkg/flatrpc"
@@ -226,6 +227,9 @@ func TestHandleConn(t *testing.T) {
 				Manager: managerMock,
 				Stats:   NewStats(),
 				Debug:   debug,
+				Logf: func(_ int, msg string, args ...any) {
+					t.Logf(msg, args...)
+				},
 			})
 			assert.NoError(t, err)
 			serv := s.(*server)
@@ -279,6 +283,9 @@ func TestMachineCheckCrash(t *testing.T) {
 			Procs:               4,
 			Slowdown:            1,
 			machineCheckStarted: checkBegan,
+			Logf: func(_ int, msg string, args ...any) {
+				t.Logf(msg, args...)
+			},
 		},
 		Executor: executor,
 		Dir:      t.TempDir(),
@@ -328,4 +335,39 @@ func TestMachineCheckCrash(t *testing.T) {
 	if err := <-secondCh; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestHandleMachineInfoLocalModules(t *testing.T) {
+	target, err := prog.GetTarget(targets.FreeBSD, targets.AMD64)
+	require.NoError(t, err)
+	localModules := []*vminfo.KernelModule{
+		{Name: "", Size: 0x1000, Path: "/obj/kernel.full"},
+	}
+	cfg := &mgrconfig.Config{
+		Type:    "gce",
+		Sandbox: "none",
+		Cover:   true,
+		Procs:   4,
+		Derived: mgrconfig.Derived{
+			TargetOS:     targets.FreeBSD,
+			TargetArch:   targets.AMD64,
+			TargetVMArch: targets.AMD64,
+			Target:       target,
+			SysTarget:    targets.Get(targets.FreeBSD, targets.AMD64),
+			Timeouts:     targets.Timeouts{Slowdown: 1},
+			LocalModules: localModules,
+		},
+	}
+	managerMock := mocks.NewManager(t)
+	managerMock.EXPECT().CoverageFilter(localModules).Return(nil, nil).Once()
+
+	s, err := New(&RemoteConfig{
+		Config:  cfg,
+		Manager: managerMock,
+		Stats:   NewStats(),
+	})
+	require.NoError(t, err)
+	serv := s.(*server)
+	_, err = serv.handleMachineInfo(&flatrpc.InfoRequestRawT{})
+	require.NoError(t, err)
 }

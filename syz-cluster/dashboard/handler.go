@@ -22,6 +22,7 @@ import (
 	"github.com/google/syzkaller/syz-cluster/pkg/blob"
 	"github.com/google/syzkaller/syz-cluster/pkg/db"
 	"github.com/google/syzkaller/syz-cluster/pkg/service"
+	"golang.org/x/sync/errgroup"
 )
 
 type dashboardHandler struct {
@@ -540,9 +541,22 @@ func (h *dashboardHandler) allPatches(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return fmt.Errorf("failed to query patches: %w", err)
 	}
-	for _, patch := range patches {
-		err = h.streamBlob(w, patch.BodyURI)
-		if err != nil {
+	var eg errgroup.Group
+	eg.SetLimit(service.ParallelBlobOps)
+	bodies := make([][]byte, len(patches))
+	for i, patch := range patches {
+		eg.Go(func() error {
+			var err error
+			bodies[i], err = blob.ReadAllBytes(h.blobStorage, patch.BodyURI)
+			return err
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	for _, body := range bodies {
+		if _, err := w.Write(body); err != nil {
 			return err
 		}
 	}
@@ -570,6 +584,7 @@ func (h *dashboardHandler) findingInfo(w http.ResponseWriter, r *http.Request) e
 		if err != nil {
 			return err
 		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintf(w, "# %s\n", opts)
 		_, err = w.Write(repro)
 		return err
@@ -577,7 +592,7 @@ func (h *dashboardHandler) findingInfo(w http.ResponseWriter, r *http.Request) e
 		return h.streamBlob(w, finding.CReproURI)
 	case "triage_trajectory":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		return h.streamBlob(w, finding.TriageTrajectoryURI)
+		return h.streamBlob(w, finding.TriageTrajectoryURI.StringVal)
 	default:
 		return fmt.Errorf("%w: unknown key value", errBadRequest)
 	}
@@ -631,7 +646,7 @@ func (h *dashboardHandler) sessionTestStepLog(w http.ResponseWriter, r *http.Req
 	} else if step == nil {
 		return fmt.Errorf("%w: step", errNotFound)
 	}
-	return h.streamBlob(w, step.LogURI)
+	return h.streamBlob(w, step.LogURI.StringVal)
 }
 
 func (h *dashboardHandler) streamBlob(w http.ResponseWriter, uri string) error {
@@ -643,12 +658,19 @@ func (h *dashboardHandler) streamBlob(w http.ResponseWriter, uri string) error {
 		return err
 	}
 	defer reader.Close()
+	// Blobs contain patches, logs and reproducers that may come from untrusted sources.
+	// Don't let net/http sniff them as HTML unless the caller asked for a specific type.
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	_, err = io.Copy(w, reader)
 	return err
 }
 
 func errToStatus(f func(http.ResponseWriter, *http.Request) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Make browsers strictly follow the Content-Type we set.
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		err := f(w, r)
 		if errors.Is(err, errNotFound) {
 			http.Error(w, err.Error(), http.StatusNotFound)

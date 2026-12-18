@@ -25,17 +25,17 @@ func TestProviderResolveModels(t *testing.T) {
 		{
 			name:     "resolves core model pool",
 			category: backend.CoreModel,
-			want:     []string{"gemini-3.8-flash"},
+			want:     []string{"gemini-4-hydrogen", "gemini-3.8-flash"},
 		},
 		{
 			name:     "resolves lightweight model pool",
 			category: backend.LightweightModel,
-			want:     []string{"gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"},
+			want:     []string{"gemini-3.8-flash", "gemini-3.7-flash"},
 		},
 		{
 			name:     "resolves deep reasoning model pool",
 			category: backend.DeepReasoningModel,
-			want:     []string{"gemini-3.1-pro-preview"},
+			want:     []string{"gemini-4-carbon", "gemini-4-argon"},
 		},
 		{
 			name:     "returns nil for unrecognized category",
@@ -98,10 +98,27 @@ func TestParseLLMError(t *testing.T) {
 				Message: `Resource has been exhausted (e.g. check quota).`,
 			},
 			outputErr: &backend.RetryError{
-				Delay: time.Minute,
+				Delay:         30 * time.Second,
+				IsExponential: true,
 				Err: genai.APIError{
 					Code:    429,
 					Message: `Resource has been exhausted (e.g. check quota).`,
+				},
+			},
+		},
+		{
+			inputErr: genai.APIError{
+				Code: 429,
+				// nolint:lll
+				Message: `TPM quota exhausted. No spare capacity is currently available to serve over-limit requests. Please try again later, reduce your request rate or request an increase to your PayGo TPM limit. Details: https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/standard-paygo.`,
+			},
+			outputErr: &backend.RetryError{
+				Delay:         30 * time.Second,
+				IsExponential: true,
+				Err: genai.APIError{
+					Code: 429,
+					// nolint:lll
+					Message: `TPM quota exhausted. No spare capacity is currently available to serve over-limit requests. Please try again later, reduce your request rate or request an increase to your PayGo TPM limit. Details: https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/standard-paygo.`,
 				},
 			},
 		},
@@ -143,7 +160,9 @@ func TestParseLLMError(t *testing.T) {
 					BlockReason: genai.BlockedReasonSafety,
 				},
 			},
-			outputErr: errors.New("request blocked: SAFETY"),
+			outputErr: &backend.BlockedError{
+				Err: errors.New("request blocked: SAFETY"),
+			},
 		},
 		{
 			resp: &genai.GenerateContentResponse{
@@ -153,7 +172,9 @@ func TestParseLLMError(t *testing.T) {
 					},
 				},
 			},
-			outputErr: errors.New("SAFETY"),
+			outputErr: &backend.BlockedError{
+				Err: errors.New("SAFETY"),
+			},
 		},
 		{
 			resp: &genai.GenerateContentResponse{
@@ -220,8 +241,7 @@ func TestParseLLMErrorBackoff(t *testing.T) {
 	// Let's verify that RetryErrors are correctly parsed to backoff formats from code.
 	err0 := genai.APIError{Code: 503}
 	err := parseLLMError(err0, "model")
-	var rErr *backend.RetryError
-	if !errors.As(err, &rErr) || rErr.Delay != time.Second || !rErr.IsExponential {
+	if rErr, ok := errors.AsType[*backend.RetryError](err); !ok || rErr.Delay != time.Second || !rErr.IsExponential {
 		t.Errorf("expected RetryError with 1s exponential delay, got %v", err)
 	}
 }
@@ -263,4 +283,19 @@ func TestToGenaiContentThoughtSignature(t *testing.T) {
 	require.Len(t, got.Parts, 2)
 	require.Equal(t, []byte(skipThoughtSignatureValidator), got.Parts[0].ThoughtSignature)
 	require.Equal(t, []byte("custom_sig"), got.Parts[1].ThoughtSignature)
+}
+
+func TestProviderAPIKeys(t *testing.T) {
+	keys := ParseAPIKeys(" key1\nkey2 \r\n\n\tkey3\n")
+	require.Equal(t, []string{"key1", "key2", "key3"}, keys)
+
+	p, err := NewProvider(t.Context(), Config{APIKeys: keys})
+	require.NoError(t, err)
+	used := map[string]int{}
+	for range 2 * len(keys) {
+		c, err := p.Client(t.Context())
+		require.NoError(t, err)
+		used[c.(*client).client.ClientConfig().APIKey]++
+	}
+	require.Equal(t, map[string]int{"key1": 2, "key2": 2, "key3": 2}, used)
 }

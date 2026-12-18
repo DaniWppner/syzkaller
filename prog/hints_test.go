@@ -6,6 +6,7 @@ package prog
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/google/syzkaller/pkg/image"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -322,6 +324,23 @@ func TestHintsCheckDataArg(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Neutralization of a candidate may replace the argument's buffer (see DataArg.SetData).
+// That must not affect the remaining candidates.
+func TestHintsCheckDataArgNeutralized(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	typ := target.SyscallMap["test$hint_data"].Args[0].Type.(*PtrType).Elem
+	dataArg := MakeDataArg(typ, DirIn, []byte("AAAAAAAAAA"))
+	comps := CompMap{0x4141414141414141: compSet(0x4242424242424242)}
+	var got []string
+	checkDataArg(dataArg, comps, func() bool {
+		got = append(got, string(dataArg.Data()))
+		dataArg.SetData([]byte("neutralized"))
+		return true
+	})
+	assert.Equal(t, []string{"BBBBBBBBAA", "ABBBBBBBBA", "AABBBBBBBB"}, got)
+	assert.Equal(t, "AAAAAAAAAA", string(dataArg.Data()))
 }
 
 func TestHintsCompressedImage(t *testing.T) {
@@ -849,6 +868,47 @@ func TestHintsLimiter(t *testing.T) {
 	})
 }
 
+func TestIntTypeUselessHintsRange(t *testing.T) {
+	tests := []struct {
+		name              string
+		begin, end, align uint64
+		want              []uint64
+	}{
+		{
+			name:  "end at -1",
+			begin: math.MaxUint64 - 2,
+			end:   math.MaxUint64,
+			want:  []uint64{math.MaxUint64 - 2, math.MaxUint64 - 1, math.MaxUint64},
+		},
+		{
+			name:  "aligned, end at -1",
+			begin: math.MaxUint64 - 15,
+			end:   math.MaxUint64,
+			align: 8,
+			want:  []uint64{math.MaxUint64 - 15, math.MaxUint64 - 7},
+		},
+		{
+			name:  "aligned, last step wraps",
+			begin: math.MaxUint64 - 19,
+			end:   math.MaxUint64 - 2,
+			align: 8,
+			want:  []uint64{math.MaxUint64 - 19, math.MaxUint64 - 11, math.MaxUint64 - 3},
+		},
+		{
+			name:  "crossing zero",
+			begin: math.MaxUint64,
+			end:   1,
+			want:  []uint64{math.MaxUint64, 0, 1},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			typ := &IntType{RangeBegin: test.begin, RangeEnd: test.end, Align: test.align}
+			assert.Equal(t, test.want, typ.calcUselessHints()[len(specialInts):])
+		})
+	}
+}
+
 func perPCCount(comps CompMap) map[uint64]int {
 	res := make(map[uint64]int)
 	for _, ops2 := range comps {
@@ -870,4 +930,38 @@ func compSet(vals ...uint64) map[uint64]map[uint64]bool {
 		m[v][1] = true
 	}
 	return m
+}
+
+func TestHintsLineage(t *testing.T) {
+	target, rs, iters := initTest(t)
+	ct := target.DefaultChoiceTable()
+	iters /= 10 // the test takes long
+	r := newRand(target, rs)
+	candidates := 0
+	for range iters {
+		p := target.Generate(rs, 5, ct)
+		if p.countArgs() > maxArgCutoff {
+			continue
+		}
+		seedUUID := p.UUID
+		seen := map[uuid.UUID]bool{seedUUID: true}
+		for j, c := range p.Calls {
+			comps := make(CompMap)
+			for v := range extractValues(c) {
+				comps.Add(1, v, r.randInt64(), true)
+			}
+			p.MutateWithHints(j, comps, func(p1 *Prog) bool {
+				assert.False(t, seen[p1.UUID], "duplicate UUID %v", p1.UUID)
+				seen[p1.UUID] = true
+				assert.Equal(t, []uuid.UUID{seedUUID}, p1.Parents)
+				assert.Equal(t, []LineageOp{LineageHint}, p1.LastSteps)
+				candidates++
+				return true
+			})
+		}
+		assert.Equal(t, seedUUID, p.UUID)
+		assert.Empty(t, p.Parents)
+		assert.Empty(t, p.LastSteps)
+	}
+	assert.NotZero(t, candidates)
 }

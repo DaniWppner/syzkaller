@@ -16,11 +16,11 @@ import (
 	"github.com/google/syzkaller/pkg/aflow"
 	"github.com/google/syzkaller/pkg/aflow/action/crash"
 	"github.com/google/syzkaller/pkg/aflow/syzspec"
+	"github.com/google/syzkaller/pkg/build"
 	"github.com/google/syzkaller/pkg/cover/backend"
 	"github.com/google/syzkaller/pkg/db"
 	"github.com/google/syzkaller/pkg/fuzzer/queue"
 	"github.com/google/syzkaller/pkg/hash"
-	"github.com/google/syzkaller/pkg/log"
 	"github.com/google/syzkaller/pkg/osutil"
 	"github.com/google/syzkaller/pkg/symbolizer"
 	"github.com/google/syzkaller/prog"
@@ -29,9 +29,8 @@ import (
 )
 
 type ExecuteCorpusArgs struct {
+	crash.Target
 	CorpusPath    string `json:",omitempty"`
-	TargetOS      string
-	TargetArch    string
 	Syzkaller     string
 	Image         string
 	Type          string
@@ -72,23 +71,43 @@ func executeCorpusAction(ctx *aflow.Context, args ExecuteCorpusArgs) (ExecuteCor
 	if err != nil {
 		return ExecuteCorpusResult{}, fmt.Errorf("unknown target: %s/%s", args.TargetOS, args.TargetArch)
 	}
-	sysTarget := targets.Get(args.TargetOS, args.TargetArch)
-	if sysTarget == nil {
-		return ExecuteCorpusResult{}, fmt.Errorf("unknown sys target: %s/%s", args.TargetOS, args.TargetArch)
-	}
 
-	corpusDB, err := db.OpenReadOnly(args.CorpusPath)
+	targetConfig := crash.TargetConfig{
+		AgentName:    "corpus-executor",
+		Target:       args.Target,
+		Syzkaller:    args.Syzkaller,
+		Image:        args.Image,
+		Type:         args.Type,
+		KernelSrc:    args.KernelSrc,
+		KernelObj:    args.KernelObj,
+		KernelCommit: args.KernelCommit,
+		Snapshot:     false,
+		Sandbox:      "none",
+	}
+	// Coverage PCs and vmlinux belong to the kernel, which may have a different arch
+	// than the programs (e.g. 386 programs are executed under an amd64 kernel).
+	kernelTarget, err := kernelSysTarget(args.Target)
 	if err != nil {
-		return ExecuteCorpusResult{}, fmt.Errorf("failed to open corpus db: %w", err)
-	}
-	sortedKeys := slices.Sorted(maps.Keys(corpusDB.Records))
-	if len(sortedKeys) == 0 {
-		return ExecuteCorpusResult{}, nil
+		return ExecuteCorpusResult{}, err
 	}
 
-	desc := fmt.Sprintf("corpus-execution-v1-%v-%v", args.KernelCommit, corpusSig)
+	kernelPath := filepath.Join(args.KernelObj, filepath.FromSlash(build.LinuxKernelImage(kernelTarget.Arch)))
+	kernelSig, err := hash.File(kernelPath)
+	if err != nil {
+		return ExecuteCorpusResult{}, fmt.Errorf("failed to hash kernel image: %w", err)
+	}
+
+	desc := fmt.Sprintf("corpus-execution-v2-%v-%v", kernelSig.String(), corpusSig)
 	dir, err := ctx.Cache("corpus-execution", desc, func(dir string) error {
-		log.Logf(1, "aflow: executing corpus from %q (%d programs)", args.CorpusPath, len(sortedKeys))
+		corpusDB, err := db.OpenReadOnly(args.CorpusPath)
+		if err != nil {
+			return fmt.Errorf("failed to open corpus db: %w", err)
+		}
+		sortedKeys := slices.Sorted(maps.Keys(corpusDB.Records))
+		if len(sortedKeys) == 0 {
+			return osutil.WriteJSON(filepath.Join(dir, "index.json"), syzspec.CorpusData{})
+		}
+		ctx.Logf(1, "aflow: executing corpus from %q (%d programs)", args.CorpusPath, len(sortedKeys))
 		// Preserve custom VM settings (memory, QEMU flags, disk images) while setting instance count.
 		var vmConfig map[string]any
 		if len(args.VM) > 0 {
@@ -100,25 +119,11 @@ func executeCorpusAction(ctx *aflow.Context, args ExecuteCorpusArgs) (ExecuteCor
 			vmConfig = make(map[string]any)
 		}
 		vmConfig["count"] = args.CorpusVMCount
-		if b, err := json.Marshal(vmConfig); err != nil {
+		vmCfg, err := json.Marshal(vmConfig)
+		if err != nil {
 			return fmt.Errorf("failed to serialize VM config: %w", err)
-		} else {
-			args.VM = b
 		}
-
-		targetConfig := crash.TargetConfig{
-			AgentName:    "corpus-executor",
-			TargetArch:   args.TargetArch,
-			Syzkaller:    args.Syzkaller,
-			Image:        args.Image,
-			Type:         args.Type,
-			VM:           args.VM,
-			KernelSrc:    args.KernelSrc,
-			KernelObj:    args.KernelObj,
-			KernelCommit: args.KernelCommit,
-			Snapshot:     false,
-			Sandbox:      "none",
-		}
+		targetConfig.VM = vmCfg
 
 		workdir, err := ctx.TempDir()
 		if err != nil {
@@ -131,17 +136,18 @@ func executeCorpusAction(ctx *aflow.Context, args ExecuteCorpusArgs) (ExecuteCor
 			return fmt.Errorf("failed to build config: %w", err)
 		}
 
-		err = aflow.RunIsolatedManager(ctx.Context, cfg, false, func(mgrCtx context.Context, rm *aflow.RunnerManager) error {
-			return streamExecuteCorpus(mgrCtx, rm, streamCorpusParams{
-				dir:        dir,
-				records:    corpusDB.Records,
-				sortedKeys: sortedKeys,
-				target:     target,
-				sysTarget:  sysTarget,
-				vmType:     args.Type,
-				kernelObj:  args.KernelObj,
+		err = aflow.RunIsolatedManager(ctx.Context, cfg, false, ctx.Logf,
+			func(mgrCtx context.Context, rm *aflow.RunnerManager) error {
+				return streamExecuteCorpus(mgrCtx, rm, streamCorpusParams{
+					dir:          dir,
+					records:      corpusDB.Records,
+					sortedKeys:   sortedKeys,
+					target:       target,
+					kernelTarget: kernelTarget,
+					vmType:       args.Type,
+					kernelObj:    args.KernelObj,
+				})
 			})
-		})
 		if err != nil {
 			return fmt.Errorf("failed to execute corpus: %w", err)
 		}
@@ -152,6 +158,15 @@ func executeCorpusAction(ctx *aflow.Context, args ExecuteCorpusArgs) (ExecuteCor
 	}
 
 	return ExecuteCorpusResult{CorpusDir: dir}, nil
+}
+
+// kernelSysTarget returns the target describing the kernel (VM) architecture.
+func kernelSysTarget(target crash.Target) (*targets.Target, error) {
+	sysTarget := targets.Get(target.TargetOS, target.VMArch())
+	if sysTarget == nil {
+		return nil, fmt.Errorf("unknown VM target: %s/%s", target.TargetOS, target.VMArch())
+	}
+	return sysTarget, nil
 }
 
 // rollingBucketWriter buffers serialized programs in memory and flushes them
@@ -259,9 +274,10 @@ type streamCorpusParams struct {
 	records    map[string]db.Record
 	sortedKeys []string
 	target     *prog.Target
-	sysTarget  *targets.Target
-	vmType     string
-	kernelObj  string
+	// kernelTarget describes the kernel (VM) arch, used for coverage and symbolization.
+	kernelTarget *targets.Target
+	vmType       string
+	kernelObj    string
 }
 
 type completedProg struct {
@@ -272,7 +288,7 @@ type completedProg struct {
 // streamExecuteCorpus streams programs continuously across the VM pool via a sliding window,
 // writes bucket files, and builds the search index.
 func streamExecuteCorpus(ctx context.Context, rm *aflow.RunnerManager, params streamCorpusParams) error {
-	symb := symbolizer.Make(params.sysTarget)
+	symb := symbolizer.Make(params.kernelTarget)
 	defer symb.Close()
 
 	streamer := newCorpusStreamer(rm, params, symb)
@@ -294,7 +310,7 @@ func newCorpusStreamer(rm *aflow.RunnerManager, params streamCorpusParams, symb 
 	return &corpusStreamer{
 		rm:           rm,
 		params:       params,
-		vmlinux:      filepath.Join(params.kernelObj, params.sysTarget.KernelObject),
+		vmlinux:      filepath.Join(params.kernelObj, params.kernelTarget.KernelObject),
 		symb:         symb,
 		bucketWriter: newRollingBucketWriter(params.dir, targetBucketSizeBytes),
 		indexBuilder: newIncrementalIndexBuilder(),
@@ -366,7 +382,7 @@ func (s *corpusStreamer) feedPrograms(ctx context.Context) error {
 		rec := s.params.records[k]
 		p, err := s.params.target.Deserialize(rec.Val, prog.NonStrict)
 		if err != nil {
-			log.Logf(1, "aflow: failed to deserialize program %s: %v", k, err)
+			s.rm.Logf(1, "aflow: failed to deserialize program %s: %v", k, err)
 			continue
 		}
 		pData := p.Serialize()
@@ -442,11 +458,11 @@ func (s *corpusStreamer) processBatch(batch []completedProg, executedCount int) 
 	if len(batch) == 0 {
 		return nil
 	}
-	pcToHashes := extractBatchCoverage(batch, s.params.sysTarget, s.params.vmType)
+	pcToHashes := extractBatchCoverage(batch, s.params.kernelTarget, s.params.vmType)
 	if err := symbolizeBatchCoverage(s.symb, s.vmlinux, pcToHashes, s.pcCache, s.indexBuilder); err != nil {
 		return err
 	}
-	log.Logf(2, "aflow: %d/%d executed", executedCount, len(s.params.sortedKeys))
+	s.rm.Logf(2, "aflow: %d/%d executed", executedCount, len(s.params.sortedKeys))
 	return nil
 }
 
@@ -484,9 +500,7 @@ func extractBatchCoverage(batch []completedProg, sysTarget *targets.Target,
 	// Sort program hashes deterministically for reproducible index outputs.
 	result := make(map[uint64][]string, len(pcToHashes))
 	for pc, hashSet := range pcToHashes {
-		hashes := slices.Collect(maps.Keys(hashSet))
-		slices.Sort(hashes)
-		result[pc] = hashes
+		result[pc] = slices.Sorted(maps.Keys(hashSet))
 	}
 	return result
 }

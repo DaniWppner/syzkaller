@@ -168,7 +168,7 @@ execprog: descriptions
 ci: descriptions
 	GOOS=$(HOSTOS) GOARCH=$(HOSTARCH) $(HOSTGO) build $(GOHOSTFLAGS) -o ./bin/syz-ci github.com/google/syzkaller/syz-ci
 
-hub: descriptions
+hub:
 	GOOS=$(HOSTOS) GOARCH=$(HOSTARCH) $(HOSTGO) build $(GOHOSTFLAGS) -o ./bin/syz-hub github.com/google/syzkaller/syz-hub
 
 agent: descriptions
@@ -289,7 +289,7 @@ bin/syz-fmt:
 	$(HOSTGO) build $(GOHOSTFLAGS) -o $@ ./tools/syz-fmt
 
 configs: kconf
-	bin/syz-kconf -config dashboard/config/linux/main.yml -sourcedir $(SOURCEDIR) -instance=$(INSTANCE)
+	SYZ_DISABLE_SANDBOXING=yes bin/syz-kconf -config dashboard/config/linux/main.yml -sourcedir $(SOURCEDIR) -instance=$(INSTANCE)
 
 tidy: descriptions
 	clang-tidy -quiet -header-filter=executor/[^_].* -warnings-as-errors=* \
@@ -384,8 +384,11 @@ presubmit_dashboard: descriptions
 
 presubmit_race: descriptions
 	# -race requires cgo
+	# Run unit tests and benchmarks separately: passing -bench to `go test`
+	# forces all packages to run serially, leaving multi-core runners idle.
 	CGO_ENABLED=1 $(GO) test -race; if test $$? -ne 2; then \
-	CGO_ENABLED=1 SYZ_SKIP_DEV_APPSERVER_TESTS=1 $(GO) test -race -short -vet=off -bench=.* -benchtime=.2s ./... ;\
+		CGO_ENABLED=1 SYZ_SKIP_DEV_APPSERVER_TESTS=1 $(GO) test -race -short -vet=off ./... && \
+		GO="$(GO)" ./tools/run-race-benchmarks.sh; \
 	fi
 
 presubmit_race_dashboard: descriptions

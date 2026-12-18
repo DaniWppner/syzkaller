@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 
 	"github.com/google/syzkaller/pkg/asset"
+	"github.com/google/syzkaller/pkg/vminfo"
 )
 
 type Config struct {
@@ -17,6 +18,11 @@ type Config struct {
 	RawTarget string `json:"target"`
 	// URL that will display information about the running syz-manager process (e.g. "localhost:50000").
 	HTTP string `json:"http"`
+	// Externally reachable URL of the web UI reported to the dashboard and syz-hub (optional,
+	// e.g. "https://example.com:8080"). Use it if the manager cannot determine its own public address,
+	// e.g. when running behind a proxy. The URL is published, so it must not contain credentials.
+	// Ignored if "http" is empty.
+	HTTPPublicURL string `json:"http_public_url,omitempty"`
 	// TCP address to serve RPC for fuzzer processes (optional).
 	RPC string `json:"rpc,omitempty"`
 	// Location of a working directory for the syz-manager process. Outputs here include:
@@ -133,6 +139,10 @@ type Config struct {
 	// "android": emulate permissions of an untrusted Android app (supported only on Linux)
 	Sandbox string `json:"sandbox"`
 
+	// Capabilities required from the boot test environment (e.g. {"vendor": "intel", "nested": true}).
+	// Verified against the automatically detected capabilities during machine check.
+	RequiredTestCapabilities *vminfo.Capabilities `json:"required_test_capabilities"`
+
 	// This value is passed as an argument to executor and allows to adjust sandbox behavior
 	// via manager config. For example you can switch between system and user accounts based
 	// on this value.
@@ -187,6 +197,10 @@ type Config struct {
 	// If this list is not empty and none of the regexps match a bug, it's suppressed.
 	// Regexps are matched against bug title, guilty file and maintainer emails.
 	Interests []string `json:"interests,omitempty"`
+	// List of regexps to select bugs to reproduce (optional).
+	// If this list is not empty, only bugs whose title matches at least one of the regexps are reproduced.
+	// Other bugs are still fuzzed for and saved, just not reproduced.
+	ReproduceOnly []string `json:"reproduce_only,omitempty"`
 
 	// Path to the strace binary compiled for the target architecture.
 	// If set, for each reproducer syzkaller will run it once more under strace and save

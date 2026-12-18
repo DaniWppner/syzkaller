@@ -6,8 +6,11 @@ package vcs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"net/mail"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
@@ -22,6 +25,9 @@ import (
 	"github.com/google/syzkaller/pkg/report/crash"
 	"github.com/google/syzkaller/sys/targets"
 )
+
+// ErrObjectNotFound is returned when a requested repository object or file path does not exist.
+var ErrObjectNotFound = errors.New("object not found")
 
 type Repo interface {
 	// Poll checkouts the specified repository/branch.
@@ -38,7 +44,8 @@ type Repo interface {
 	// FetchTags forces the fetching of tags from the specified remote repository.
 	FetchTags(repo string) error
 
-	// SwitchCommit checkouts the specified commit without fetching.
+	// SwitchCommit checks out the specified commit without fetching it,
+	// though it may still fetch submodules if present.
 	SwitchCommit(commit string) (*Commit, error)
 
 	// Commit returns info about the specified commit hash.
@@ -69,6 +76,8 @@ type Repo interface {
 	// Returns true if the current tree contains the specified commit.
 	// Remote is not fetched and only commits reachable from the checked out HEAD are searched
 	// (e.g. do CheckoutBranch before).
+	// A commit that is missing from the repository is reported as not contained,
+	// a malformed revision is reported as an error.
 	Contains(commit string) (bool, error)
 
 	// LatestCommits lists all latest commit hashes well as their commit dates.
@@ -114,6 +123,7 @@ type Bisecter interface {
 	PreviousReleaseTags(commit, compilerType string) ([]string, error)
 
 	IsRelease(commit string) (bool, error)
+	IsReleaseOrRC(commit string) (bool, error)
 
 	EnvForCommit(defaultCompiler, compilerType, binDir, commit string,
 		kernelConfig []byte, backports []BackportCommit) (*BisectEnv, error)
@@ -122,6 +132,25 @@ type Bisecter interface {
 type ConfigMinimizer interface {
 	Minimize(target *targets.Target, original, baseline []byte, types []crash.Type,
 		dt debugtracer.DebugTracer, pred func(test []byte) (BisectResult, error)) ([]byte, error)
+}
+
+// ObjectReader reads multiple file objects from a repository.
+// Implementations are not required to be safe for concurrent use.
+type ObjectReader interface {
+	io.Closer
+
+	// Object returns the contents of file name at the specified commit.
+	// If the commit or file path does not exist (or refers to a non-file object),
+	// it returns an error wrapping ErrObjectNotFound while keeping the reader usable.
+	Object(name, commit string) ([]byte, error)
+}
+
+// BatchObjectReader may be optionally implemented by Repo to support reading
+// multiple file objects via persistent ObjectReader instances.
+type BatchObjectReader interface {
+	// NewObjectReader starts a persistent reader for fetching multiple file objects.
+	// Callers must close the returned ObjectReader when done.
+	NewObjectReader() (ObjectReader, error)
 }
 
 type Commit struct {
@@ -205,16 +234,30 @@ type BisectEnv struct {
 	KernelConfig []byte
 }
 
-type RepoOpt int
+type repoConfig struct {
+	precious     bool
+	dontSandbox  bool
+	readOnlyDirs []string
+}
 
-const (
-	// RepoPrecious is intended for command-line tools that work with a user-provided repo.
+type RepoOpt func(*repoConfig)
+
+var (
+	// OptPrecious is intended for command-line tools that work with a user-provided repo.
 	// Such repo won't be re-created to recover from errors, but rather return errors.
 	// If this option is not specified, the repo can be re-created from scratch to recover from any errors.
-	OptPrecious RepoOpt = iota
-	// Don't use sandboxing suitable for pkg/build.
-	OptDontSandbox
+	OptPrecious = RepoOpt(func(c *repoConfig) { c.precious = true })
+	// OptDontSandbox disables sandboxing suitable for pkg/build.
+	OptDontSandbox = RepoOpt(func(c *repoConfig) { c.dontSandbox = true })
 )
+
+// OptReadOnlyDirs mounts additional host directories read-only inside the git sandbox
+// (e.g. a reference repository directory used via git clone --reference).
+func OptReadOnlyDirs(dirs ...string) RepoOpt {
+	return func(c *repoConfig) {
+		c.readOnlyDirs = append(c.readOnlyDirs, dirs...)
+	}
+}
 
 func NewRepo(os, vmType, dir string, opts ...RepoOpt) (Repo, error) {
 	switch os {
@@ -247,46 +290,56 @@ func NewLKMLRepo(dir string) Repo {
 }
 
 func Patch(dir string, patch []byte) error {
-	// Do --check first to not mess with partially consistent state.
-	args := []string{"apply", "-p1", "--ignore-whitespace", "--check", "-"}
-	cmd := osutil.Command("git", args...)
-	if err := osutil.Sandbox(cmd, true, true); err != nil {
-		return err
+	// Mount .git and its alternates read-only as defense-in-depth alongside git apply,
+	// so untrusted patches cannot modify config, hooks, or alternates trusted by later git runs.
+	roDirs := GitReadOnlyDirs(dir)
+	runApply := func(extraArgs ...string) ([]byte, error) {
+		args := append([]string{"-c", "core.hooksPath=/dev/null", "apply", "-p1", "--ignore-whitespace"}, extraArgs...)
+		args = append(args, "-")
+		cmd := osutil.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Stdin = bytes.NewReader(patch)
+		opts := []osutil.SandboxOption{
+			osutil.SandboxMountRW(dir),
+			osutil.SandboxEnv(sandboxedGitEnv()...),
+		}
+		if len(roDirs) > 0 {
+			opts = append(opts, osutil.SandboxMountRO(roDirs...))
+		}
+		if err := osutil.Sandbox(cmd, opts...); err != nil {
+			return nil, err
+		}
+		if len(cmd.Env) > 0 {
+			cmd.Env = unsandboxedGitEnv()
+		}
+		return cmd.CombinedOutput()
 	}
-	cmd.Stdin = bytes.NewReader(patch)
-	cmd.Dir = dir
-	if output, err := cmd.CombinedOutput(); err != nil {
-		// If it reverses clean, then it's already applied.
-		cmd = osutil.Command("git", "apply", "-p1", "--ignore-whitespace", "--reverse", "--check", "-")
-		if err := osutil.Sandbox(cmd, true, true); err != nil {
+	// Do --check first to not mess with partially consistent state.
+	if output, err := runApply("--check"); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
 			return err
 		}
-		cmd.Stdin = bytes.NewReader(patch)
-		cmd.Dir = dir
-		if _, err := cmd.CombinedOutput(); err == nil {
+		// If it reverses clean, then it's already applied.
+		if _, err := runApply("--reverse", "--check"); err == nil {
 			return fmt.Errorf("patch is already applied")
 		}
-		return fmt.Errorf("failed to apply patch:\n%s", output)
+		return fmt.Errorf("failed to apply patch: %w\n%s", err, output)
 	}
 	// Now apply for real.
-	args = []string{"apply", "-p1", "--ignore-whitespace", "-"}
-	cmd = osutil.Command("git", args...)
-	if err := osutil.Sandbox(cmd, true, true); err != nil {
-		return err
-	}
-	cmd.Stdin = bytes.NewReader(patch)
-	cmd.Dir = dir
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to apply patch after dry run:\n%s", output)
+	if output, err := runApply(); err != nil {
+		return fmt.Errorf("failed to apply patch after dry run: %w\n%s", err, output)
 	}
 	return nil
 }
 
 // CheckRepoAddress does a best-effort approximate check of a git repo address.
 func CheckRepoAddress(repo string) bool {
-	return gitLocalRepoRe.MatchString(repo) ||
-		gitRemoteRepoRe.MatchString(repo) ||
-		gitSSHRepoRe.MatchString(repo)
+	return gitLocalRepoRe.MatchString(repo) || CheckRemoteRepoAddress(repo)
+}
+
+// CheckRemoteRepoAddress checks that repo looks like a remote (non-local) git repo address.
+func CheckRemoteRepoAddress(repo string) bool {
+	return gitRemoteRepoRe.MatchString(repo) || gitSSHRepoRe.MatchString(repo)
 }
 
 // CheckBranch does a best-effort approximate check of a git branch name.
@@ -308,7 +361,7 @@ func ParseReleaseTag(tag string) (v1, v2, rc, v3 int) {
 		return
 	}
 	for ptr, idx := range map[*int]int{
-		&v1: 1, &v2: 2, &rc: 3, &v3: 4,
+		&v1: 1, &v2: 2, &v3: 3, &rc: 4,
 	} {
 		if matches[idx] == "" {
 			continue
@@ -323,24 +376,19 @@ func ParseReleaseTag(tag string) (v1, v2, rc, v3 int) {
 	return
 }
 
-func runSandboxed(dir, command string, args ...string) ([]byte, error) {
-	cmd := osutil.Command(command, args...)
-	cmd.Dir = dir
-	if err := osutil.Sandbox(cmd, true, false); err != nil {
-		return nil, err
-	}
-	return osutil.Run(time.Hour, cmd)
-}
-
 var (
 	gitLocalRepoRe = regexp.MustCompile(`^file:///[a-zA-Z0-9-_./~]+(/)?$`)
 	// nolint: lll
 	gitRemoteRepoRe = regexp.MustCompile(`^(git|ssh|http|https|ftp|ftps|sso)://[a-zA-Z0-9-_.]+(:[0-9]+)?(/[a-zA-Z0-9-_./~]+)?(/)?$`)
 	// nolint: lll
 	gitSSHRepoRe = regexp.MustCompile(`^(git|ssh|http|https|ftp|ftps|sso)@[a-zA-Z0-9-_.]+(:[a-zA-Z0-9-_]+)?(/[a-zA-Z0-9-_./~]+)?(/)?$`)
-	gitBranchRe  = regexp.MustCompile("^[a-zA-Z0-9-_/.]{2,200}$")
+	// The first character must not be '-': branch names are passed to git as positional
+	// arguments (e.g. the fetch refspec in CheckoutBranch), and a leading '-' would make
+	// git interpret an attacker-controlled value as a command-line option. git itself
+	// also disallows ref names starting with '-', so no valid branch is rejected.
+	gitBranchRe  = regexp.MustCompile("^[a-zA-Z0-9_/.][a-zA-Z0-9-_/.]{1,199}$")
 	gitHashRe    = regexp.MustCompile("^[a-f0-9]{8,40}$")
-	releaseTagRe = regexp.MustCompile(`^v([0-9]+).([0-9]+)(?:-rc([0-9]+))?(?:\.([0-9]+))?$`)
+	releaseTagRe = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:-rc([0-9]+))?$`)
 	// CC: is intentionally not on this list, see #1441.
 	ccRes = []*regexp.Regexp{
 		regexp.MustCompile(`^Reviewed\-.*: (.*)$`),

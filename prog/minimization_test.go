@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/google/syzkaller/pkg/hash"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // nolint:gocyclo
@@ -32,9 +35,10 @@ func TestMinimize(t *testing.T) {
 			"linux",
 			"amd64",
 			MinimizeCorpus,
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"sched_yield()\n" +
-				"pipe2(&(0x7f0000000000), 0x0)\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+sched_yield()
+pipe2(&(0x7f0000000000), 0x0)
+`,
 			2,
 			func(p *Prog, callIndex int) bool {
 				if len(p.Calls) == 0 {
@@ -45,9 +49,10 @@ func TestMinimize(t *testing.T) {
 				}
 				return false
 			},
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"sched_yield()\n" +
-				"pipe2(&(0x7f0000000000), 0x0)\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+sched_yield()
+pipe2(&(0x7f0000000000), 0x0)
+`,
 			2,
 		},
 		// Remove a call.
@@ -55,16 +60,18 @@ func TestMinimize(t *testing.T) {
 			"linux",
 			"amd64",
 			MinimizeCorpus,
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"sched_yield()\n" +
-				"pipe2(&(0x7f0000000000)={0xffffffffffffffff, 0xffffffffffffffff}, 0x0)\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+sched_yield()
+pipe2(&(0x7f0000000000)={0xffffffffffffffff, 0xffffffffffffffff}, 0x0)
+`,
 			2,
 			func(p *Prog, callIndex int) bool {
 				// Aim at removal of sched_yield.
 				return len(p.Calls) == 2 && p.Calls[0].Meta.Name == "mmap" && p.Calls[1].Meta.Name == "pipe2"
 			},
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"pipe2(0x0, 0x0)\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+pipe2(0x0, 0x0)
+`,
 			1,
 		},
 		// Remove two dependent calls.
@@ -72,9 +79,10 @@ func TestMinimize(t *testing.T) {
 			"linux",
 			"amd64",
 			MinimizeCorpus,
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"pipe2(&(0x7f0000000000)={0x0, 0x0}, 0x0)\n" +
-				"sched_yield()\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+pipe2(&(0x7f0000000000)={0x0, 0x0}, 0x0)
+sched_yield()
+`,
 			2,
 			func(p *Prog, callIndex int) bool {
 				// Aim at removal of pipe2 and then mmap.
@@ -94,17 +102,19 @@ func TestMinimize(t *testing.T) {
 			"linux",
 			"amd64",
 			MinimizeCorpus,
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"pipe2(&(0x7f0000000000)={<r0=>0x0, 0x0}, 0x0)\n" +
-				"write(r0, &(0x7f0000000000)=\"1155\", 0x2)\n" +
-				"sched_yield()\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+pipe2(&(0x7f0000000000)={<r0=>0x0, 0x0}, 0x0)
+write(r0, &(0x7f0000000000)="1155", 0x2)
+sched_yield()
+`,
 			3,
 			func(p *Prog, callIndex int) bool {
 				return p.String() == "mmap-write-sched_yield"
 			},
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"write(0xffffffffffffffff, 0x0, 0x0)\n" +
-				"sched_yield()\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+write(0xffffffffffffffff, 0x0, 0x0)
+sched_yield()
+`,
 			2,
 		},
 		// Remove a call and replace results.
@@ -112,17 +122,19 @@ func TestMinimize(t *testing.T) {
 			"linux",
 			"amd64",
 			MinimizeCorpus,
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"r0=open(&(0x7f0000000000)=\"1155\", 0x0, 0x0)\n" +
-				"write(r0, &(0x7f0000000000)=\"1155\", 0x2)\n" +
-				"sched_yield()\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+r0=open(&(0x7f0000000000)="1155", 0x0, 0x0)
+write(r0, &(0x7f0000000000)="1155", 0x2)
+sched_yield()
+`,
 			-1,
 			func(p *Prog, callIndex int) bool {
 				return p.String() == "mmap-write-sched_yield"
 			},
-			"mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)\n" +
-				"write(0xffffffffffffffff, 0x0, 0x0)\n" +
-				"sched_yield()\n",
+			`mmap(&(0x7f0000000000/0x1000)=nil, 0x1000, 0x3, 0x32, 0xffffffffffffffff, 0x0)
+write(0xffffffffffffffff, 0x0, 0x0)
+sched_yield()
+`,
 			-1,
 		},
 		// Minimize pointer.
@@ -156,14 +168,16 @@ func TestMinimize(t *testing.T) {
 			"test",
 			"64",
 			MinimizeCorpus,
-			"r0 = test$res0()\n" +
-				"test$res1(r0)\n",
+			`r0 = test$res0()
+test$res1(r0)
+`,
 			-1,
 			func(p *Prog, callIndex int) bool {
 				return false
 			},
-			"r0 = test$res0()\n" +
-				"test$res1(r0)\n",
+			`r0 = test$res0()
+test$res1(r0)
+`,
 			-1,
 		},
 		{
@@ -459,4 +473,84 @@ func TestMinimizeCallIndex(t *testing.T) {
 			t.Fatalf("bad call index after minimization")
 		}
 	}
+}
+
+func TestMinimizeRandomLineage(t *testing.T) {
+	target, rs, iters := initTest(t)
+	iters /= 10 // Long test.
+	ct := target.DefaultChoiceTable()
+	r := rand.New(rs)
+	type candidate struct {
+		content  string
+		accepted bool
+	}
+	for range iters {
+		for _, mode := range []MinimizeMode{MinimizeCorpus, MinimizeCrash, MinimizeCrashSnapshot} {
+			p := target.Generate(rs, 5, ct)
+			inputUUID := p.UUID
+			candidates := make(map[uuid.UUID]candidate)
+			minP, _ := Minimize(p, len(p.Calls)-1, mode, func(p1 *Prog, callIndex int) bool {
+				assert.Equal(t, []uuid.UUID{inputUUID}, p1.Parents)
+				assert.Equal(t, []LineageOp{LineageMinimize}, p1.LastSteps)
+				content := string(p1.Serialize())
+				if prev, ok := candidates[p1.UUID]; ok {
+					assert.Equal(t, prev.content, content, "the same UUID with different content")
+				}
+				accepted := r.Intn(2) == 0
+				candidates[p1.UUID] = candidate{content, accepted}
+				return accepted
+			})
+			anyAccepted := false
+			for _, c := range candidates {
+				anyAccepted = anyAccepted || c.accepted
+			}
+			if !anyAccepted {
+				assert.Equal(t, inputUUID, minP.UUID)
+			} else {
+				c, ok := candidates[minP.UUID]
+				require.True(t, ok, "the result UUID was not executed")
+				assert.True(t, c.accepted)
+				assert.Equal(t, c.content, string(minP.Serialize()))
+			}
+			assert.Equal(t, inputUUID, p.UUID)
+			assert.Empty(t, p.Parents)
+			assert.Empty(t, p.LastSteps)
+		}
+	}
+}
+
+func TestMinimizeBufferRevertLineage(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	p, err := target.Deserialize([]byte(`test$blob0(&(0x7f0000000000)="0102030405060708")`), Strict)
+	require.NoError(t, err)
+	// The buffer is shrunk to 0 (rejected), 4 (accepted), 2 and 3 (rejected and reverted in place).
+	var acceptedUUID uuid.UUID
+	minP, _ := Minimize(p, 0, MinimizeCorpus, func(p1 *Prog, callIndex int) bool {
+		ptr := p1.Calls[0].Args[0].(*PointerArg)
+		if ptr.Res == nil || ptr.Res.Size() != 4 {
+			return false
+		}
+		require.Equal(t, uuid.Nil, acceptedUUID, "accepted twice")
+		acceptedUUID = p1.UUID
+		return true
+	})
+	require.NotEqual(t, uuid.Nil, acceptedUUID)
+	assert.Equal(t, "test$blob0(&(0x7f0000000000)=\"01020304\")\n", string(minP.Serialize()))
+	assert.Equal(t, acceptedUUID, minP.UUID)
+}
+
+func TestMinimizeDedupLineage(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	input := "mutate3(&(0x7f0000000000)=[0x1, 0x1, 0x1, 0x1], 0x4)\n"
+	p, err := target.Deserialize([]byte(input), Strict)
+	require.NoError(t, err)
+	seen := make(map[string]bool)
+	minP, _ := Minimize(p, 0, MinimizeCorpus, func(p1 *Prog, callIndex int) bool {
+		content := string(p1.Serialize())
+		assert.False(t, seen[content], "the same candidate was executed twice:\n%s", content)
+		seen[content] = true
+		return false
+	})
+	assert.Equal(t, input, string(minP.Serialize()))
+	assert.Equal(t, p.UUID, minP.UUID)
 }

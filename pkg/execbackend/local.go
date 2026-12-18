@@ -50,7 +50,8 @@ func (m *localManager) DebugFilter(modules []*vminfo.KernelModule) ([]uint64, er
 	return []uint64{}, nil
 }
 
-func (m *localManager) MachineChecked(features flatrpc.Feature, syscalls map[*prog.Syscall]bool) error {
+func (m *localManager) MachineChecked(features flatrpc.Feature,
+	syscalls map[*prog.Syscall]bool, capabilities *vminfo.Capabilities) error {
 	if m.source != nil {
 		m.backend.SetSource(m.source)
 	}

@@ -1,0 +1,127 @@
+# Documentation. Source locations that generate progs:
+
+## Clone call sites:
+### prog/clone.go/Clone (internal)
+Callsites at
+* pkg/fuzzer/job.go: part of mutation processes.
+* prog/mutation.go: part of mutation processes.
+* prog/hints.go: part of mutation process (MutateWithHints)
+* prog/collide.go: part of randomCollide.
+* prog/minimization.go: part of minimization process. 
+
+## Mutations:
+* prog/hints.go/MutateWithHints
+* prog/mutation.go/Mutate
+* prog/mutation.go/MutateWithOpts 
+
+## Generations:
+* prog/generation.go/Generate
+* prog/rand.go/DataMmapProg (parent-less)
+
+## Collide (called by pkg/fuzzer/job.go/randomCollide):
+* prog/collide.go/AssignRandomAsync
+* prog/collide.go/AssignRandomRerun
+* prog/collide.go/DoubleExecCollide
+* /collide.go/DupCallCollide
+
+## Minimization:
+* prog/minimization.go/Minimize
+
+## Prog API helpers:
+* prog/prog.go/RemoveCall (internal)
+* prog/prog.go/FilterInplace (internal)
+
+## Parentless generation:
+* prog/encoding.go/Deserialize (used at the beginning of corpus deserializing campaign)
+* pkg/compiler/compiler.go/Compile (not involved in fuzzing loop)
+
+## Corpus retrieval:
+* pkg/corpus/prio.go/ChooseProgram (the dual is pkg/corpus/corpus.go/Save)
+
+## Fuzzer proccesses:
+* pkg/fuzzer/fuzzer.go/triageProgCall launches
+
+    * Mutation
+    * Minimization
+
+# Plan. Modify all of these to mantain lineage:
+
+The plan is to add a new invariant to the Prog struct of prog/prog.go:
+It always mantains a uuid, and a list of (immediate) parents's uuids.
+Also, they tell us what the last step that produced the prog was, if any.
+An empty parent list it was generated from thin air.
+
+Every time before a prog is exec'd, all of these fields are made sure 
+to be up-to-date.
+Additionaly, the fuzzer's corpus mantains these fields as well.
+On the other hand, the persistent corpus database erases this information.
+
+The way to generate the uuids is by relying on google's github.com/google/uuid, as is standard in Syzkaller for UUIDs already.
+This is because a global count is hard to mantain accross modules and campaigns as they are stopped and relaunched.
+
+## prog/prog.go/ Prog
+ add:
+```
+UUID uuid.UUID
+Parents []uuid.UUID
+LastSteps []LineageOp
+```
+* The fields are exported and read directly; there are no accessor methods.
+* `LineageOp` is an enum (prog/prog.go), not free-form strings: squash, splice, insertCall,
+mutateArg, removeCall, hint, fault injection, minimization, and the four collide transformations
+(DoubleExec, DupCall, RandomAsync, RandomRerun). Its zero value is an invalid marker that is never recorded.
+* The step-by-step implementation is in `lineage_implementation_plan.md`.
+
+## Clone
+### prog/clone.go/Clone
+* should be updated to handle all new Prog fields, by cloning the uuid, parent list and lastStep list.
+
+## Mutations:
+### prog/mutation.go/Mutate & prog/mutation.go/MutateWithOpts 
+* Should generate a new uuid and mantain the list of parents.
+* The list of parents contains the original parent always at the beginning.
+* (*mutator).splice adds parents
+* Paths that go through (*randGen).resourceCentric should add parents if they're being used for a resource.
+* Last steps should include all of the mutator options that where chosen (squash, splice, insertCall, etc.)
+### prog/hints.go/MutateWithHints
+* Should generate a new uuid on each new Prog.
+* Parent is always the original Prog.
+* Last steps should be "hint-mutation" or similar.
+### pkg/fuzzer/job.go/(*faultInjectionJob).run
+* Should generate a new uuid and mantain the list of parents.
+* Last steps should include "fault injection" or similar.
+
+## Generations:
+### prog/generation.go/Generate
+* Should generate a new uuid.
+* (*randGen).resourceCentric is executed on an empty corpus, so parents should be empty.
+* Last steps should be empty/"generated" or similar.
+
+## Collide
+### pkg/fuzzer/job.go/randomCollide
+* Should mantain the current uuid as this is an intermediate process.
+* Parents should not change for the same reason.
+* Last steps should include all of the collisions done (DoubleExec, DupCall, RandomAsync, RandomRerun).
+
+## Minimization:
+### prog/minimization.go/Minimize
+* Should generate a new uuid each time before exec'ing
+* Parent is always the triaged prog.
+* Last step should be "minimization" or similar
+
+## Parentless generation:
+### prog/encoding.go/Deserialize
+* should generate a new uuid.
+* Last step and parents should be empty.
+
+## Corpus storage/retrieval:
+### pkg/corpus/prio.go/ChooseProgram
+* needs no change as it retrieves stored programs verbatim.
+### pkg/corpus/corpus.go/Save
+* when deduplicating, allow it to copy the existing prog's uuid.
+This signals that if this prog is chosen, the true "parent" is the Prog that was saved first.
+
+# Plan. Interact with lineage:
+## prog/encoding.go/Serialize
+* This should not be modified, as it is part of `corpus.db`, which we do not want to interact with.
+* An option is to leverage the `verbose` flag to include the lineage data for logging purposes.

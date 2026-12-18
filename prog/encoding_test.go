@@ -75,12 +75,13 @@ func TestCallSet(t *testing.T) {
 			1,
 		},
 		{
-			"getpid()\n" +
-				"open(0x1, something that this package may not understand)\n" +
-				"getpid()\n" +
-				"#read()\n" +
-				"\n" +
-				"close$foo(&(0x0000) = {})\n",
+			`getpid()
+open(0x1, something that this package may not understand)
+getpid()
+#read()
+
+close$foo(&(0x0000) = {})
+`,
 			true,
 			[]string{"getpid", "open", "close$foo"},
 			4,
@@ -383,6 +384,12 @@ func TestDeserialize(t *testing.T) {
 		{
 			In:  "  test$opt2(0x0)",
 			Out: "test$opt2(0x0)",
+		},
+		{
+			In: `r=test$res2()
+test$res3(&(0x7f0000000000)=r)
+`,
+			Err: `is DirOut, but references`,
 		},
 	})
 }

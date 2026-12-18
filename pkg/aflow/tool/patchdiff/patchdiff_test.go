@@ -4,6 +4,7 @@
 package patchdiff
 
 import (
+	"os"
 	"path/filepath"
 	"regexp"
 	"testing"
@@ -12,10 +13,11 @@ import (
 	"github.com/google/syzkaller/pkg/osutil"
 	"github.com/google/syzkaller/pkg/vcs"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPatchDiff(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := osutil.SandboxTempDir(t)
 	repoDir := filepath.Join(tmpDir, "repo", "linux")
 	repo := vcs.MakeTestRepo(t, repoDir)
 
@@ -46,7 +48,7 @@ int main() {
 	})
 
 	// Make an uncommitted change in the middle of a longer file.
-	osutil.WriteFile(filepath.Join(repoDir, "foo.c"), []byte(`
+	osutil.WriteSandboxFile(t, filepath.Join(repoDir, "foo.c"), []byte(`
 #include <stdio.h>
 
 void helper() {
@@ -105,6 +107,15 @@ int main() {
 		},
 		"", aflow.TestWorkdir(tmpDir))
 
+	// Test a call without any arguments (the way an LLM calls it), File must be optional
+	// and the result must be exactly the same as with an explicitly empty File.
+	toolState := map[string]any{"KernelScratchSrc": repoDir}
+	resNoArgs, err := aflow.TestToolRun(Tool, toolState, map[string]any{})
+	require.NoError(t, err)
+	resEmptyFile, err := aflow.TestToolRun(Tool, toolState, map[string]any{"File": ""})
+	require.NoError(t, err)
+	require.Equal(t, resEmptyFile, resNoArgs)
+
 	// Test restricting diff to a specific file.
 	aflow.TestTool(t, Tool,
 		state{KernelScratchSrc: repoDir},
@@ -130,4 +141,15 @@ int main() {
 		result{},
 		"git diff failed: the file is outside the repository",
 		aflow.TestWorkdir(tmpDir))
+}
+
+func TestPatchDiffSandbox(t *testing.T) {
+	osutil.RequireSandbox(t)
+	repo := vcs.MakeTestRepo(t, osutil.SandboxTempDir(t))
+	cfg := filepath.Join(repo.Dir, ".git", "config")
+	require.NoError(t, os.Chown(cfg, 0, 0))
+	require.NoError(t, os.Chmod(cfg, 0600))
+	_, err := aflow.TestToolRun(Tool, map[string]any{"KernelScratchSrc": repo.Dir}, map[string]any{})
+	require.Error(t, err)
+	assert.Contains(t, osutil.VerboseMessage(err), "Permission denied")
 }

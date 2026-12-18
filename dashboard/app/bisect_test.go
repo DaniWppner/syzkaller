@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -80,9 +81,9 @@ func TestBisectCause(t *testing.T) {
 	c.expectEQ(pollResp.SyzkallerCommit, build.SyzkallerCommit)
 	c.expectEQ(pollResp.ReproOpts, []byte("repro opts 3"))
 	c.expectEQ(pollResp.ReproSyz, []byte(
-		"# See https://goo.gl/kgGztJ for information about syzkaller reproducers.\n"+
-			"#repro opts 3\n"+
-			"syncfs(3)"))
+		`# See https://goo.gl/kgGztJ for information about syzkaller reproducers.
+#repro opts 3
+syncfs(3)`))
 	c.expectEQ(pollResp.ReproC, []byte("int main() { return 3; }"))
 
 	// Bisection failed with an error.
@@ -502,8 +503,17 @@ func TestBisectCauseInconclusive(t *testing.T) {
 		c.expectEQ(len(msg.Attachments), 0)
 		c.expectEQ(msg.Body, fmt.Sprintf(`Bisection is inconclusive: the first bad commit could be any of:
 
-111111111111 kernel: break build
-222222222222 kernel: now add a bug to the broken build
+commit 111111111111111111111111
+Author: Hacker Kernelov <hacker@kernel.org>
+Date:   Wed Feb 9 04:05:06 2000 +0000
+
+    kernel: break build
+
+commit 222222222222222222222222
+Author: Author Kernelov <author@kernel.org>
+Date:   Fri Feb 9 04:05:06 2001 +0000
+
+    kernel: now add a bug to the broken build
 
 bisection log:  %[2]v
 start commit:   111111111111 kernel_commit_title1
@@ -542,8 +552,17 @@ C reproducer:   %[5]v
 
 Bisection is inconclusive: the first bad commit could be any of:
 
-111111111111 kernel: break build
-222222222222 kernel: now add a bug to the broken build
+commit 111111111111111111111111
+Author: Hacker Kernelov <hacker@kernel.org>
+Date:   Wed Feb 9 04:05:06 2000 +0000
+
+    kernel: break build
+
+commit 222222222222222222222222
+Author: Author Kernelov <author@kernel.org>
+Date:   Fri Feb 9 04:05:06 2001 +0000
+
+    kernel: now add a bug to the broken build
 
 bisection log:  %[6]v
 
@@ -1111,10 +1130,14 @@ func TestBugBisectionInvalidation(t *testing.T) {
 	c.expectEQ(job.InvalidatedBy, "")
 
 	// Mark bisection as invalid, but do not restart it.
-	_, err = c.AuthGET(AccessAdmin, "/admin?action=invalidate_bisection&key="+jobKey.Encode())
+	_, err = c.AuthPOSTForm(AccessAdmin, "/admin", url.Values{
+		"action": {"invalidate_bisection"},
+		"key":    {jobKey.Encode()},
+	})
 	var httpErr *HTTPError
 	c.expectTrue(errors.As(err, &httpErr))
 	c.expectEQ(httpErr.Code, http.StatusFound)
+	c.expectEQ(httpErr.Headers.Get("Location"), bugURL)
 
 	// The invalidated bisection should have vanished from the web UI
 	job, _ = c.loadSingleJob()
@@ -1132,9 +1155,14 @@ func TestBugBisectionInvalidation(t *testing.T) {
 	c.expectEQ(resp.ID, "")
 
 	// Invalidate the bisection once more (why not), but this time ask dashboard to redo it.
-	_, err = c.AuthGET(AccessAdmin, "/admin?action=invalidate_bisection&key="+jobKey.Encode()+"&restart=1")
+	_, err = c.AuthPOSTForm(AccessAdmin, "/admin", url.Values{
+		"action":  {"invalidate_bisection"},
+		"key":     {jobKey.Encode()},
+		"restart": {"1"},
+	})
 	c.expectTrue(errors.As(err, &httpErr))
 	c.expectEQ(httpErr.Code, http.StatusFound)
+	c.expectEQ(httpErr.Headers.Get("Location"), bugURL)
 	bug, _ = c.loadSingleBug()
 	c.expectEQ(bug.BisectCause, BisectNot)
 

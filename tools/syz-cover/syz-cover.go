@@ -54,7 +54,7 @@ var (
 	flagDateTo = flag.String("to",
 		civil.DateOf(time.Now()).String(), "heatmap date to(optional)")
 	flagForFile = flag.String("for-file", "", "[optional]show file coverage")
-	flagRepo    = flag.String("repo", "git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+	flagRepo    = flag.String("repo", "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
 		"[optional] repo to be used by -for-file")
 	flagCommit       = flag.String("commit", "latest", "[optional] commit to be used by -for-file")
 	flagNamespace    = flag.String("namespace", "upstream", "[optional] used by -for-file")
@@ -76,9 +76,9 @@ func toolFileCover() {
 	if err != nil {
 		tool.Fail(err)
 	}
-	config := cover.DefaultTextRenderConfig()
+	config := covermerger.DefaultTextRenderConfig()
 	config.ShowLineSourceExplanation = *flagDebug
-	mr, err := cover.GetMergeResult(context.Background(),
+	mr, err := covermerger.GetMergeResult(context.Background(),
 		*flagNamespace,
 		*flagRepo,
 		*flagCommit,
@@ -89,7 +89,7 @@ func toolFileCover() {
 		tool.Fail(err)
 	}
 
-	details, err := cover.RendFileCoverage(
+	details, err := covermerger.RendFileCoverage(
 		*flagRepo,
 		*flagCommit,
 		*flagForFile,

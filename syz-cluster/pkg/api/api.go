@@ -8,6 +8,7 @@ package api
 import (
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/syzkaller/pkg/vcs"
@@ -43,11 +44,14 @@ type RetestTask struct {
 }
 
 const (
-	FocusNet     = "net"
-	FocusKVM     = "kvm"
-	FocusIoUring = "io_uring"
-	FocusBPF     = "bpf"
-	FocusFS      = "fs"
+	FocusNet       = "net"
+	FocusBluetooth = "bluetooth"
+	FocusKVM       = "kvm"
+	FocusIoUring   = "io_uring"
+	FocusBPF       = "bpf"
+	FocusFS        = "fs"
+	FocusUSB       = "usb"
+	FocusMM        = "mm"
 )
 
 const MaxRCFocusedPatches = 35
@@ -87,22 +91,21 @@ type Tree struct {
 // KernelFuzzConfig is a specific fuzzing assignment.
 // Based on it, the triage step will construct FuzzTasks.
 type KernelFuzzConfig struct {
-	EmailLists     []string `json:"email_lists" yaml:"email_lists"`
-	Track          string   `json:"track" yaml:"track"` // E.g. KASAN.
-	KernelConfig   string   `json:"kernel_config" yaml:"kernel_config"`
-	Focus          string   `json:"focus" yaml:"focus"`
-	CorpusURL      string   `json:"corpus_url" yaml:"corpus_url"`
-	SkipCoverCheck bool     `json:"skip_cover_check" yaml:"skip_cover_check"`
-	BugTitleRe     string   `json:"bug_title_re" yaml:"bug_title_re"`
+	Track          string `json:"track" yaml:"track"` // E.g. KASAN.
+	KernelConfig   string `json:"kernel_config" yaml:"kernel_config"`
+	Focus          string `json:"focus" yaml:"focus"`
+	CorpusURL      string `json:"corpus_url" yaml:"corpus_url"`
+	SkipCoverCheck bool   `json:"skip_cover_check" yaml:"skip_cover_check"`
+	BugTitleRe     string `json:"bug_title_re" yaml:"bug_title_re"`
 }
 
 // FuzzTriageTarget is a single record in the list of supported fuzz configs.
 type FuzzTriageTarget struct {
-	EmailLists  []string            `json:"email_lists" yaml:"email_lists"`
-	PathRegexps []string            `json:"path_regexps" yaml:"path_regexps"`
-	Focus       string              `json:"focus" yaml:"focus"`
-	CorpusURL   string              `json:"corpus_url" yaml:"corpus_url"`
-	Campaigns   []*KernelFuzzConfig `json:"campaigns" yaml:"campaigns"`
+	PathRegexps        []string            `json:"path_regexps" yaml:"path_regexps"`
+	ExcludePathRegexps []string            `json:"exclude_path_regexps,omitempty" yaml:"exclude_path_regexps,omitempty"`
+	Focus              string              `json:"focus" yaml:"focus"`
+	CorpusURL          string              `json:"corpus_url" yaml:"corpus_url"`
+	Campaigns          []*KernelFuzzConfig `json:"campaigns" yaml:"campaigns"`
 }
 
 type BuildRequest struct {
@@ -240,7 +243,9 @@ func (s *Series) IsStableBackport() bool {
 		return false
 	}
 	if slices.ContainsFunc(s.SubjectTags, func(tag string) bool {
-		return StableVersion(tag) != ""
+		return strings.EqualFold(tag, "autosel") ||
+			strings.EqualFold(tag, "stable") ||
+			StableVersion(tag) != ""
 	}) {
 		return true
 	}
@@ -258,7 +263,9 @@ func (s *Series) IsStableRC() bool {
 	return s.GetStableRCVersion() != ""
 }
 
-var stableVersionRe = regexp.MustCompile(`^(?:linux-|stable-)?v?(\d+\.\d+)(?:\.y|\.\d+)?$`)
+var stableVersionRe = regexp.MustCompile(
+	`^(?:linux-|stable-)?v?(\d+\.\d+)(?:\.y|\.\d+)?(?:-v?\d+\.\d+(?:\.y|\.\d+)?)*$`,
+)
 
 func StableVersion(str string) string {
 	m := stableVersionRe.FindStringSubmatch(str)
@@ -320,6 +327,7 @@ type SessionReport struct {
 	PatchLink  string       `json:"patch_link,omitempty"`
 	InReplyTo  string       `json:"in_reply_to,omitempty"`
 	Error      string       `json:"error,omitempty"`
+	SkipReason string       `json:"skip_reason,omitempty"`
 }
 
 type Finding struct {

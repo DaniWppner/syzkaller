@@ -35,12 +35,17 @@ type Params struct {
 	Linker       string
 	Ccache       string
 	UserspaceDir string
+	// Optional VM image used to build the kernel, needed for some cross-compilation targets.
+	BuilderImage string
 	CmdlineFile  string
 	SysctlFile   string
 	Config       []byte
 	Tracer       debugtracer.DebugTracer
 	BuildCPUs    int // If 0, all CPUs will be used.
-	Build        json.RawMessage
+	// Extra KEY=VALUE environment variables for the kernel build (only used for Linux builds).
+	// The build runs in a sandbox with a cleared environment, so this is the only way to pass them.
+	Env   []string
+	Build json.RawMessage
 }
 
 // ImageDetails contains information that is returned from the Image function.
@@ -97,7 +102,10 @@ func Image(params Params) (details ImageDetails, err error) {
 		}
 	}
 	details, err = builder.build(params)
-	if details.CompilerID == "" {
+	// For kernels built inside a VM, the host compiler has nothing to do with the build.
+	// TODO: report the guest compiler identity for failed VM builds as well
+	// (e.g. the guest build script could print it before building the kernel).
+	if details.CompilerID == "" && !bsdBuildsInVM(params) {
 		// Fill in the compiler info even if the build failed.
 		var idErr error
 		details.CompilerID, idErr = compilerIdentity(params.Compiler)
@@ -232,6 +240,9 @@ func ExtractRootCause(err error, OS, kernelSrc string) error {
 	if !errors.As(err, &verr) {
 		return err
 	}
+	if infraErr := BwrapInfraError(err); infraErr != err {
+		return infraErr
+	}
 	reason, file := extractCauseInner(verr.Output, kernelSrc)
 	if len(reason) == 0 {
 		return err
@@ -256,6 +267,24 @@ func ExtractRootCause(err error, OS, kernelSrc string) error {
 		kernelErr.Recipients = maintainers
 	}
 	return kernelErr
+}
+
+// BwrapInfraError converts bubblewrap runtime diagnostics into *InfraError so host
+// sandbox failures are never misclassified as kernel build or lint failures.
+func BwrapInfraError(err error) error {
+	var verr *osutil.VerboseError
+	if !errors.As(err, &verr) {
+		return err
+	}
+	trimmed := bytes.TrimSpace(verr.Output)
+	if !bytes.HasPrefix(trimmed, []byte("bwrap: ")) {
+		return err
+	}
+	title, _, _ := bytes.Cut(trimmed, []byte{'\n'})
+	return &InfraError{
+		Title:  string(title),
+		Output: verr.Output,
+	}
 }
 
 func extractCauseInner(s []byte, kernelSrc string) ([]byte, string) {

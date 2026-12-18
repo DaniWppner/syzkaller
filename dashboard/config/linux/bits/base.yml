@@ -114,9 +114,6 @@ config:
  # use DWARF5 by default. So we enable DWARF4 explicitly and don't
  # enable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT.
  - DEBUG_INFO_DWARF4
- # CONFIG_DEBUG_INFO_BTF breaks the build since 5.14 merge window:
- #    https://lkml.kernel.org/r/YOLzFecogWmdZ5Hc@infradead.org
- - DEBUG_INFO_BTF: [-v5.13]
  - DEBUG_INFO_REDUCED: n
 
  # PROPELLER_CLANG adds section .llvm_bb_addr_map that is used to get BB details.
@@ -192,8 +189,10 @@ config:
  # More debugging info is always good.
  - NMI_CHECK_CPU: [x86_64, v6.3]
 
- # We use GVNIC on Google Cloud.
- - GVE: [-arm, -riscv, -s390, -timeouts_emu]
+ # We use GVNIC and NVMe boot disks on Google Cloud.
+ - NET_VENDOR_GOOGLE: [-s390, -timeouts_emu]
+ - GVE: [-s390, -timeouts_emu]
+ - BLK_DEV_NVME
 
  # If syzkaller gets to /dev/{mem,kmem,ioport}, it will destroy the machine.
  # It managed to do so with some mount's, chdir's and bogus file names.

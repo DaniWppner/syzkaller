@@ -144,7 +144,8 @@ static void os_init(int argc, char** argv, char* data, size_t data_size)
 		pkey_free(pkeys[npkey]);
 }
 
-static intptr_t execute_syscall(const call_t* c, intptr_t a[kMaxArgs])
+// Disable kCFI: syz-sysgen casts target functions to the 9-arg syscall_t, which traps with SIGILL on mismatch.
+static NO_SANITIZE_KCFI intptr_t execute_syscall(const call_t* c, intptr_t a[kMaxArgs])
 {
 	if (c->call)
 		return c->call(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
@@ -182,13 +183,13 @@ static void cover_close(cover_t* cov)
 	cov->fd = -1;
 }
 
-static void cover_protect(cover_t* cov)
+static void cover_protect()
 {
 	if (pkeys_enabled && pkey_set(RESERVED_PKEY, PKEY_DISABLE_WRITE))
 		debug("pkey_set failed: %d\n", errno);
 }
 
-static void cover_unprotect(cover_t* cov)
+static void cover_unprotect()
 {
 	if (pkeys_enabled && pkey_set(RESERVED_PKEY, 0))
 		debug("pkey_set failed: %d\n", errno);
@@ -207,13 +208,17 @@ static void cover_mmap(cover_t* cov)
 	if (cov->mmap_alloc_ptr == MAP_FAILED)
 		exitf("failed to preallocate kcov buffer");
 	// Now map the kcov buffer to the file, overwriting the existing mapping above.
-	int prot = flag_read_only_coverage ? PROT_READ : (PROT_READ | PROT_WRITE);
-	void* data_buf = (char*)mmap(cov->mmap_alloc_ptr + SYZ_PAGE_SIZE, cov->data_size,
-				     prot, MAP_SHARED | MAP_FIXED, cov->fd, 0);
+	void* data_buf = mmap(cov->mmap_alloc_ptr + SYZ_PAGE_SIZE, cov->data_size,
+			      PROT_READ, MAP_SHARED | MAP_FIXED, cov->fd, 0);
 	if (data_buf == MAP_FAILED)
 		exitf("cover mmap failed");
-	if (pkeys_enabled && pkey_mprotect(data_buf, cov->data_size, prot, RESERVED_PKEY))
-		exitf("failed to pkey_mprotect kcov buffer");
+	if (!flag_read_only_coverage) {
+		// Only the first page needs to be writable to reset the coverage count in cover_reset().
+		if (pkeys_enabled && pkey_mprotect(data_buf, SYZ_PAGE_SIZE, PROT_READ | PROT_WRITE, RESERVED_PKEY))
+			exitf("failed to pkey_mprotect kcov buffer");
+		if (!pkeys_enabled && mprotect(data_buf, SYZ_PAGE_SIZE, PROT_READ | PROT_WRITE))
+			exitf("failed to mprotect kcov buffer");
+	}
 	cov->data = (char*)data_buf;
 	cov->data_end = cov->data + cov->data_size;
 	cov->data_offset = is_kernel_64_bit ? sizeof(uint64_t) : sizeof(uint32_t);
@@ -262,20 +267,22 @@ static void cover_enable(cover_t* cov, bool collect_comps, bool extra)
 static void cover_reset(cover_t* cov)
 {
 	// Callers in common_linux.h don't check this flag.
-	if (!flag_coverage)
+	if (!cover_collection_required())
 		return;
 	if (cov == 0) {
 		if (current_thread == 0)
 			fail("cover_reset: current_thread == 0");
 		cov = &current_thread->cov;
 	}
+	if (cov->data == NULL)
+		fail("cover_reset: cov->data == NULL");
 	if (flag_read_only_coverage) {
 		if (ioctl(cov->fd, KCOV_RESET_TRACE, 0))
 			fail("KCOV_RESET_TRACE failed");
 	} else {
-		cover_unprotect(cov);
+		cover_unprotect();
 		*(uint64*)cov->data = 0;
-		cover_protect(cov);
+		cover_protect();
 	}
 	cov->overflow = false;
 }
@@ -284,7 +291,7 @@ template <typename cover_data_t>
 static void cover_collect_impl(cover_t* cov)
 {
 	cov->size = *(cover_data_t*)cov->data;
-	cov->overflow = (cov->data + (cov->size + 2) * sizeof(cover_data_t)) > cov->data_end;
+	cov->overflow = cov->size >= (cov->data_end - (cov->data + cov->data_offset)) / sizeof(cover_data_t);
 }
 
 static void cover_collect(cover_t* cov)

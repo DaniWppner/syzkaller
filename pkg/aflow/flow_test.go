@@ -5,6 +5,7 @@ package aflow
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -110,7 +111,6 @@ func TestWorkflow(t *testing.T) {
 				Model:       "model1",
 				Reply:       "OutFoo",
 				Outputs:     LLMOutputs[agentOutputs](),
-				TaskType:    FormalReasoningTask,
 				Instruction: "You are smarty. {{.InBaz}}",
 				Prompt:      "Prompt: {{.InBaz}} {{.TmpFuncOutput}}",
 				Tools: []Tool{
@@ -148,7 +148,6 @@ func TestWorkflow(t *testing.T) {
 				Reply:       "OutSwarm",
 				Candidates:  2,
 				Outputs:     LLMOutputs[swarmOutputs](),
-				TaskType:    FormalReasoningTask,
 				Instruction: "Do something. {{.InBaz}}",
 				Prompt:      "Prompt: {{.InBaz}}",
 			},
@@ -156,7 +155,6 @@ func TestWorkflow(t *testing.T) {
 				Name:        "aggregator",
 				Model:       "model3",
 				Reply:       "OutAggregator",
-				TaskType:    FormalReasoningTask,
 				Instruction: "Aggregate!",
 				Prompt: `Prompt: {{.InBaz}}
 {{range $i, $v := .OutSwarm}}#{{$i}}: {{$v}}
@@ -333,10 +331,9 @@ func TestToolMisbehavior(t *testing.T) {
 		},
 		Pipeline(
 			&LLMAgent{
-				Name:     "smarty",
-				Model:    "model",
-				TaskType: FormalReasoningTask,
-				Reply:    "Reply",
+				Name:  "smarty",
+				Model: "model",
+				Reply: "Reply",
 
 				Outputs: LLMOutputs[struct {
 					AdditionalOutput int `jsonschema:"arg"`
@@ -494,4 +491,85 @@ func TestConsumeTokens(t *testing.T) {
 		require.True(t, IsFlowError(err))
 		require.Contains(t, err.Error(), "workflow reached token limit (100)")
 	})
+}
+
+func TestRecordArtifact(t *testing.T) {
+	ctx := &Context{
+		onEvent: func(*trajectory.Span) error { return nil },
+		stubContext: stubContext{
+			timeNow: time.Now,
+		},
+	}
+	parent := &trajectory.Span{Name: "parent"}
+	require.NoError(t, ctx.startSpan(parent))
+
+	// Record artifact on parent span.
+	ctx.RecordArtifact(trajectory.ArtifactSyzProg, "parent-prog")
+	require.Equal(t, "parent-prog", parent.Artifacts[trajectory.ArtifactSyzProg])
+
+	// Child span.
+	child := &trajectory.Span{Name: "child"}
+	require.NoError(t, ctx.startSpan(child))
+
+	ctx.RecordArtifact(trajectory.ArtifactSyzProg, "child-prog")
+	require.Equal(t, "child-prog", child.Artifacts[trajectory.ArtifactSyzProg])
+	require.Equal(t, "parent-prog", parent.Artifacts[trajectory.ArtifactSyzProg])
+
+	// Empty artifact is ignored.
+	ctx.RecordArtifact(trajectory.ArtifactSyzProg, "")
+	require.Equal(t, "child-prog", child.Artifacts[trajectory.ArtifactSyzProg])
+
+	require.NoError(t, ctx.finishSpan(child, nil))
+
+	// After child finishes, recording goes back to parent.
+	ctx.RecordArtifact(trajectory.ArtifactSyzProg, "parent-prog-updated")
+	require.Equal(t, "parent-prog-updated", parent.Artifacts[trajectory.ArtifactSyzProg])
+
+	require.NoError(t, ctx.finishSpan(parent, nil))
+	require.Empty(t, ctx.activeSpans)
+
+	// Recording with no active spans does not crash.
+	ctx.RecordArtifact(trajectory.ArtifactSyzProg, "orphan-prog")
+
+	// Test recording artifact inside an action.
+	var finishedSpan *trajectory.Span
+	actionCtx := &Context{
+		onEvent: func(span *trajectory.Span) error {
+			if !span.Finished.IsZero() {
+				finishedSpan = span
+			}
+			return nil
+		},
+		stubContext: stubContext{
+			timeNow: time.Now,
+		},
+	}
+	action := NewFuncAction("action-record-artifact", func(ctx *Context, in struct{}) (struct{}, error) {
+		ctx.RecordArtifact(trajectory.ArtifactSyzProg, "action-prog")
+		return struct{}{}, nil
+	})
+	require.NoError(t, action.execute(actionCtx))
+	require.NotNil(t, finishedSpan)
+	require.Equal(t, "action-prog", finishedSpan.Artifacts[trajectory.ArtifactSyzProg])
+}
+
+func TestStartSpanError(t *testing.T) {
+	errEvent := errors.New("event error")
+	ctx := &Context{
+		onEvent: func(span *trajectory.Span) error {
+			if span.Name == "child" {
+				return errEvent
+			}
+			return nil
+		},
+		stubContext: stubContext{
+			timeNow: time.Now,
+		},
+	}
+	parent := &trajectory.Span{Name: "parent"}
+	require.NoError(t, ctx.startSpan(parent))
+	require.ErrorIs(t, ctx.startSpan(&trajectory.Span{Name: "child"}), errEvent)
+	// The failed child must not break the parent span.
+	require.NoError(t, ctx.finishSpan(parent, nil))
+	require.Empty(t, ctx.activeSpans)
 }

@@ -234,3 +234,30 @@ func TestCallCoverPreserved(t *testing.T) {
 	callCover := corpus.CallCover()
 	require.Equal(t, cover.FromRaw([]uint64{10, 30}), callCover[prog.ExtraCallName].Cover)
 }
+
+func TestCorpusFirstAppearanceLineage(t *testing.T) {
+	target := getTarget(t, targets.TestOS, targets.TestArch64)
+	corpus := NewCorpus(context.Background())
+	rs := rand.NewSource(0)
+	inp := generateRangedInput(target, rs, 1, 3)
+	p := inp.Prog
+	corpus.Save(inp)
+
+	// The same content with a different identity and new signal.
+	p2, err := target.Deserialize(p.Serialize(), prog.NonStrict)
+	require.NoError(t, err)
+	require.NotEqual(t, p.UUID, p2.UUID)
+	p2UUID := p2.UUID
+	inp2 := generateRangedInput(target, rs, 4, 5)
+	inp2.Prog = p2
+	corpus.Save(inp2)
+
+	items := corpus.Items()
+	require.Len(t, items, 1)
+	assert.Same(t, p, items[0].Prog)
+	assert.Same(t, p, corpus.ChooseProgram(rand.New(rs)))
+	assert.Equal(t, p2UUID, p2.UUID)
+	assert.Empty(t, p2.Parents)
+	assert.Empty(t, p2.LastSteps)
+	assert.Equal(t, 5, items[0].Signal.Len())
+}

@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/syzkaller/pkg/aflow/backend"
@@ -23,7 +25,8 @@ import (
 
 type Provider struct {
 	mu              sync.Mutex
-	client          *genai.Client
+	clients         []*genai.Client
+	nextClient      atomic.Uint64
 	models          map[string]*modelInfo
 	modelPathPrefix string
 	modelOverride   string
@@ -34,15 +37,32 @@ type Provider struct {
 type modelInfo struct {
 	Thinking         bool
 	MinThinkingLevel backend.ThinkingLevel
-	MaxTemperature   float32
 	InputTokenLimit  int
 	OutputTokenLimit int
 }
 
 type Config struct {
 	ModelOverride   string
-	ClientConfig    *genai.ClientConfig
 	NoSafetyFilters bool
+	// APIKeys are Gemini API keys.
+	// Each workflow run sticks to a single key (to benefit from per-project implicit caching),
+	// and the keys are distributed across runs in a round-robin manner.
+	// Note that the keys only help with rate limits if they belong to different projects.
+	APIKeys []string
+	// VertexProject, if set, makes the provider use Vertex AI instead of Gemini API.
+	VertexProject  string
+	VertexLocation string
+}
+
+// ParseAPIKeys splits a newline-separated list of API keys.
+func ParseAPIKeys(keys string) []string {
+	var ret []string
+	for key := range strings.Lines(keys) {
+		if key = strings.TrimSpace(key); key != "" {
+			ret = append(ret, key)
+		}
+	}
+	return ret
 }
 
 func NewProvider(ctx context.Context, cfg Config) (*Provider, error) {
@@ -58,7 +78,7 @@ func NewProvider(ctx context.Context, cfg Config) (*Provider, error) {
 func (p *Provider) init(ctx context.Context, cfg Config) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.client != nil || p.err != nil {
+	if len(p.clients) != 0 || p.err != nil {
 		return p.err
 	}
 
@@ -69,7 +89,6 @@ func (p *Provider) init(ctx context.Context, cfg Config) error {
 			Thinking: true,
 			// Gemini 3.8 Flash does not support MINIMAL thinking.
 			MinThinkingLevel: backend.ThinkingLevelLow,
-			MaxTemperature:   2.0,
 			InputTokenLimit:  1048576,
 			OutputTokenLimit: 65536,
 		},
@@ -77,48 +96,73 @@ func (p *Provider) init(ctx context.Context, cfg Config) error {
 			Thinking: true,
 			// Gemini 3.7 Flash does not support MINIMAL thinking.
 			MinThinkingLevel: backend.ThinkingLevelLow,
-			MaxTemperature:   2.0,
 			InputTokenLimit:  1048576,
 			OutputTokenLimit: 65536,
 		},
-		"gemini-3.6-flash": {
-			Thinking:         true,
-			MaxTemperature:   2.0,
+		"gemini-4-hydrogen": {
+			Thinking: true,
+			// Gemini 4 Hydrogen does not support MINIMAL thinking.
+			MinThinkingLevel: backend.ThinkingLevelLow,
 			InputTokenLimit:  1048576,
 			OutputTokenLimit: 65536,
 		},
-		"gemini-3.1-pro-preview": {
-			Thinking:         true,
-			MaxTemperature:   2.0,
+		"gemini-4-carbon": {
+			Thinking: true,
+			// Gemini 4 Carbon does not support MINIMAL thinking.
+			MinThinkingLevel: backend.ThinkingLevelLow,
+			InputTokenLimit:  1048576,
+			OutputTokenLimit: 65536,
+		},
+		"gemini-4-argon": {
+			Thinking: true,
+			// Gemini 4 Argon does not support MINIMAL thinking.
+			MinThinkingLevel: backend.ThinkingLevelLow,
 			InputTokenLimit:  1048576,
 			OutputTokenLimit: 65536,
 		},
 	}
-	if cfg.ClientConfig != nil && cfg.ClientConfig.Backend == genai.BackendVertexAI {
-		// Vertex AI backend expects the bare model name, not prefixed with "models/".
-		// E.g. "gemini-1.5-pro" instead of "models/gemini-1.5-pro".
+	// Gemini API expects model names prefixed with "models/" (e.g. "models/gemini-1.5-pro"),
+	// while Vertex AI expects bare model names.
+	p.modelPathPrefix = "models/"
+	var clientConfigs []*genai.ClientConfig
+	switch {
+	case cfg.VertexProject != "" && len(cfg.APIKeys) != 0:
+		return fmt.Errorf("APIKeys and VertexProject are mutually exclusive")
+	case cfg.VertexProject != "":
 		p.modelPathPrefix = ""
-	} else {
-		p.modelPathPrefix = "models/"
+		clientConfigs = append(clientConfigs, &genai.ClientConfig{
+			Backend:  genai.BackendVertexAI,
+			Project:  cfg.VertexProject,
+			Location: cfg.VertexLocation,
+		})
+	case len(cfg.APIKeys) != 0:
+		for _, key := range cfg.APIKeys {
+			clientConfigs = append(clientConfigs, &genai.ClientConfig{APIKey: key})
+		}
+	default:
+		// Let genai take the configuration from the environment variables.
+		clientConfigs = append(clientConfigs, nil)
 	}
-
-	client, err := genai.NewClient(ctx, cfg.ClientConfig)
-	if err != nil {
-		p.err = err
-		return err
+	for _, clientConfig := range clientConfigs {
+		client, err := genai.NewClient(ctx, clientConfig)
+		if err != nil {
+			p.err = err
+			return err
+		}
+		p.clients = append(p.clients, client)
 	}
-	p.client = client
+	// Start from a random key, so that short-lived providers don't all use the first key.
+	p.nextClient.Store(rand.Uint64())
 	return nil
 }
 
 func (p *Provider) Client(ctx context.Context) (backend.Client, error) {
-	return &client{p: p}, nil
+	idx := p.nextClient.Add(1) % uint64(len(p.clients))
+	return &client{p: p, client: p.clients[idx]}, nil
 }
 
 func (p *Provider) Models(ctx context.Context) ([]string, error) {
-	models := slices.Collect(maps.Keys(p.models))
-	slices.Sort(models)
-	return models, nil
+	return slices.Sorted(maps.Keys(p.models)), nil
 }
 
 func (p *Provider) ResolveModels(category backend.ModelCategory) []string {
@@ -127,11 +171,11 @@ func (p *Provider) ResolveModels(category backend.ModelCategory) []string {
 	}
 	switch category {
 	case backend.DeepReasoningModel:
-		return []string{"gemini-3.1-pro-preview"}
+		return []string{"gemini-4-carbon", "gemini-4-argon"}
 	case backend.CoreModel:
-		return []string{"gemini-3.8-flash"}
+		return []string{"gemini-4-hydrogen", "gemini-3.8-flash"}
 	case backend.LightweightModel:
-		return []string{"gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"}
+		return []string{"gemini-3.8-flash", "gemini-3.7-flash"}
 	default:
 		return nil
 	}
@@ -142,24 +186,19 @@ func (p *Provider) Close() error {
 }
 
 type client struct {
-	p *Provider
+	p      *Provider
+	client *genai.Client
 }
 
 func (c *client) GenerateContent(ctx context.Context, model string, cfg *backend.GenerateConfig,
 	history []*backend.Message) (*backend.GenerateResponse, error) {
 	info := c.p.models[model]
 	if info == nil {
-		models := slices.Collect(maps.Keys(c.p.models))
-		slices.Sort(models)
-		return nil, fmt.Errorf("model %q does not exist (models: %v)", model, models)
+		return nil, fmt.Errorf("model %q does not exist (models: %v)", model, slices.Sorted(maps.Keys(c.p.models)))
 	}
 
 	genaiCfg := &genai.GenerateContentConfig{}
 	if cfg != nil {
-		if cfg.Temperature != nil {
-			temp := min(*cfg.Temperature, info.MaxTemperature)
-			genaiCfg.Temperature = &temp
-		}
 		if cfg.SystemInstruction != nil {
 			genaiCfg.SystemInstruction = toGenaiContent(cfg.SystemInstruction)
 		}
@@ -207,12 +246,13 @@ func (c *client) GenerateContent(ctx context.Context, model string, cfg *backend
 	timedCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
-	resp, err := c.p.client.Models.GenerateContent(timedCtx, c.p.modelPathPrefix+model, req, genaiCfg)
+	resp, err := c.client.Models.GenerateContent(timedCtx, c.p.modelPathPrefix+model, req, genaiCfg)
 	if err != nil {
 		if timedCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 			// The internal 10-minute timeout expired, but the parent context is still alive.
-			// This means the LLM request hung. We should retry.
-			return nil, &backend.RetryError{Delay: time.Second, Err: err}
+			// This means the LLM request hung, or the model needs more time than that to reply.
+			// The caller retries such requests with less thinking.
+			return nil, &backend.TimeoutError{Err: err}
 		}
 		return nil, parseLLMError(err, model)
 	}
@@ -254,9 +294,10 @@ func parseLLMError(err error, model string) error {
 		return &backend.RetryError{Delay: time.Minute, Err: err}
 	}
 	if apiErr.Code == 429 && (strings.Contains(apiErr.Message, "Resource exhausted. Please try again later.") ||
-		strings.Contains(apiErr.Message, "Resource has been exhausted")) {
+		strings.Contains(apiErr.Message, "Resource has been exhausted") ||
+		strings.Contains(apiErr.Message, "TPM quota exhausted")) {
 		// Vertex AI specific rate limit error (e.g. RPM/TPM exhausted).
-		return &backend.RetryError{Delay: time.Minute, Err: err}
+		return &backend.RetryError{Delay: 30 * time.Second, IsExponential: true, Err: err}
 	}
 	if apiErr.Code == 400 && strings.Contains(apiErr.Message, "The input token count exceeds the maximum") {
 		return &backend.InputTokenOverflowError{Err: err}
@@ -275,7 +316,7 @@ func parseLLMResp(resp *genai.GenerateContentResponse) error {
 			if reason == "" {
 				reason = string(resp.PromptFeedback.BlockReason)
 			}
-			return fmt.Errorf("request blocked: %v", reason)
+			return &backend.BlockedError{Err: fmt.Errorf("request blocked: %v", reason)}
 		}
 		return fmt.Errorf("empty model response")
 	}
@@ -294,10 +335,21 @@ func parseLLMResp(resp *genai.GenerateContentResponse) error {
 			// generate the same buggy output. In either case we have maxLLMRetryIters.
 			return &backend.RetryError{Delay: 0, IsExponential: false, Err: errors.New(string(candidate.FinishReason))}
 		}
-		if candidate.FinishMessage == "" {
-			return errors.New(string(candidate.FinishReason))
+		err := errors.New(string(candidate.FinishReason))
+		if candidate.FinishMessage != "" {
+			err = fmt.Errorf("%v (%v)", candidate.FinishMessage, candidate.FinishReason)
 		}
-		return fmt.Errorf("%v (%v)", candidate.FinishMessage, candidate.FinishReason)
+		// Only wrap safety and guardrail block reasons in BlockedError, rather than
+		// other failure reasons like UNEXPECTED_TOOL_CALL or FINISH_REASON_UNSPECIFIED.
+		switch candidate.FinishReason {
+		case genai.FinishReasonSafety,
+			genai.FinishReasonProhibitedContent,
+			genai.FinishReasonBlocklist,
+			genai.FinishReasonSPII,
+			genai.FinishReasonOther:
+			return &backend.BlockedError{Err: err}
+		}
+		return err
 	}
 	// We don't expect to receive these fields now.
 	// Note: CitationMetadata may be present sometimes, but we don't have uses for it.

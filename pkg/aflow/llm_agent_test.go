@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/syzkaller/pkg/aflow/backend"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,10 +36,10 @@ func TestLLMRetryLimit(t *testing.T) {
 	}
 	ctx.provider = &dummyProvider{}
 
-	agent := &LLMAgent{
+	agent := &agentSession{LLMAgent: &LLMAgent{
 		Name:  "test-agent",
 		Model: "model1",
-	}
+	}}
 
 	cfg := &backend.GenerateConfig{}
 	_, err := agent.generateContent(ctx, cfg, nil, 0, "model1", nil)
@@ -93,20 +94,26 @@ func TestTokenCompression(t *testing.T) {
 			},
 		},
 		[]any{
-			// 1. Initial request. Return a tool call with a thought signature and establish the anchor token count.
-			createToolCallResponseWithSig(150, "id1", "tick", []byte("original-sig-1")),
-			// 2. Second request. Return another tool call with a thought signature and report total tokens 260.
-			// This means delta = 260 - 150 = 110. Since 110 > compressTokensValue (100), compression triggers!
-			createToolCallResponseWithSig(260, "id2", "tick", []byte("original-sig-2")),
+			// 1. Initial request: establish the anchor token count (150) and return a tool call with a thought.
+			createToolCallResponseWithSig(150, 60, "id1", "tick", []byte("original-sig-1")),
+			// 2. Second request: total tokens exceed anchor + compressTokens (150 + 100), triggering compression.
+			// id2 (10 output + 30 thought tokens) fits in preserveHistoryTokens (50).
+			createToolCallResponseWithSig(270, 30, "id2", "tick", []byte("original-sig-2")),
 			// 3. The loop detects threshold exceeded and invokes compressContext (Flash model),
 			// followed by the main agent resuming with the truncated history.
 			func(model string, cfg *backend.GenerateConfig, req []*backend.Message) (*backend.GenerateResponse, error) {
 				if model == string(backend.LightweightModel) {
-					// Summarizer invocation: verify single user message with XML tags.
+					// Summarizer invocation: verify single user message with XML tags and thoughts from id1.
 					require.Equal(t, 1, len(req), "Summarizer should receive a single user message")
 					require.Equal(t, backend.RoleUser, req[0].Role)
-					require.Contains(t, req[0].Parts[0].Text, "<execution_history>")
-					require.Contains(t, req[0].Parts[0].Text, "</execution_history>")
+					text := req[0].Parts[0].Text
+					require.Contains(t, text, "<initial_prompt>\n[user]:\nPrompt\n\n</initial_prompt>")
+					_, history, found := strings.Cut(text, "<execution_history>")
+					require.True(t, found, "missing <execution_history>")
+					require.NotContains(t, history, "Prompt\n", "anchor prompt must not be part of execution history")
+					require.Contains(t, history, "<thought>\nthinking about id1\n</thought>")
+					require.NotContains(t, text, "thinking about id2")
+					require.Contains(t, history, "</execution_history>")
 					require.Empty(t, req[0].Parts[0].ThoughtSignature, "thought signatures must be cleared for summarizer")
 					return &backend.GenerateResponse{
 						UsageMetadata: &backend.UsageMetadata{
@@ -119,14 +126,20 @@ func TestTokenCompression(t *testing.T) {
 				// Main agent resumed with the truncated history: Anchor + Summary + Preserved Suffix.
 				require.Equal(t, 4, len(req), "History should be Anchor, Summary, and preserved suffix")
 				require.Equal(t, "Prompt", req[0].Parts[0].Text)
-				require.Equal(t, "Here is the summary of the previous execution history:\n\ncompressed summary",
-					req[1].Parts[0].Text)
+				require.Equal(t, compressedHistoryPrefix+"compressed summary", req[1].Parts[0].Text)
 				require.Equal(t, backend.RoleModel, req[2].Role)
-				require.Equal(t, "id2", req[2].Parts[0].FunctionCall.ID)
-				require.Empty(t, req[2].Parts[0].ThoughtSignature,
-					"preserved function call in generic history should have empty thought signature")
+				require.Len(t, req[2].Parts, 2, "thought part should be kept in preserved suffix")
+				require.True(t, req[2].Parts[0].Thought)
+				require.Equal(t, "thinking about id2", req[2].Parts[0].Text)
+				require.Equal(t, []byte("original-sig-2"), req[2].Parts[0].ThoughtSignature,
+					"preserved thought in suffix should keep its thought signature")
+				require.Equal(t, "id2", req[2].Parts[1].FunctionCall.ID)
+				require.Equal(t, []byte("original-sig-2"), req[2].Parts[1].ThoughtSignature,
+					"preserved function call in suffix should keep its thought signature")
 				require.Equal(t, backend.RoleUser, req[3].Role)
-				require.Equal(t, "id2", req[3].Parts[0].FunctionResponse.ID)
+				require.Len(t, req[3].Parts, 2)
+				require.Equal(t, compressedHistoryReminder, req[3].Parts[0].Text)
+				require.Equal(t, "id2", req[3].Parts[1].FunctionResponse.ID)
 				return &backend.GenerateResponse{
 					UsageMetadata: &backend.UsageMetadata{
 						InputTokens:  20, // tokens dropped after compression
@@ -140,17 +153,25 @@ func TestTokenCompression(t *testing.T) {
 	)
 }
 
-func createToolCallResponseWithSig(tokens int, id, name string, sig []byte) *backend.GenerateResponse {
-	resp := createToolCallResponse(tokens, id, name)
-	resp.Parts[0].ThoughtSignature = sig
-	return resp
+func createToolCallResponseWithSig(tokens, thoughtTokens int, id, name string, sig []byte) *backend.GenerateResponse {
+	return &backend.GenerateResponse{
+		UsageMetadata: &backend.UsageMetadata{
+			InputTokens:          tokens,
+			OutputTokens:         10,
+			OutputThoughtsTokens: thoughtTokens,
+		},
+		Parts: []backend.Part{
+			{Thought: true, Text: "thinking about " + id, ThoughtSignature: sig},
+			{FunctionCall: &backend.FunctionCall{ID: id, Name: name}, ThoughtSignature: sig},
+		},
+	}
 }
 
 // TestTokenCompressionResetsHistory verifies that when context compression occurs,
-// the duplicate tool call detection history is reset.
-// This is tested by making 3 identical calls (which fills the history up to the limit),
-// triggering compression, and then asserting that the 4th identical call is allowed
-// (whereas it would be blocked as a duplicate if history wasn't reset).
+// duplicate tool call detection drops summarized calls (id1, id2) while retaining
+// calls that remain in the preserved suffix (id3).
+// After compression, id4 and id5 are allowed (bringing the suffix + post-compression
+// count for "tick" to 3: id3, id4, id5), while id6 is blocked as the 4th duplicate call.
 func TestTokenCompressionResetsHistory(t *testing.T) {
 	type flowOutputs struct {
 		Reply string
@@ -183,11 +204,13 @@ func TestTokenCompressionResetsHistory(t *testing.T) {
 				Parts: []backend.Part{{Text: "compressed summary"}},
 			},
 			createToolCallResponse(50, "id4", "tick"),
+			createToolCallResponse(50, "id5", "tick"),
+			createToolCallResponse(50, "id6", "tick"),
 			backend.Part{Text: "Done"},
 		},
 		nil,
 	)
-	require.Equal(t, 4, toolExecutionCount, "toolHistory was not reset on compression!")
+	require.Equal(t, 5, toolExecutionCount, "expected id1..id5 to execute and id6 to be blocked as duplicate")
 }
 
 func createToolCallResponse(tokens int, id, name string) *backend.GenerateResponse {
@@ -306,7 +329,6 @@ func TestAgentRegistrationErrors(t *testing.T) {
 				Name:        "smarty",
 				Model:       "model",
 				Reply:       "Result",
-				TaskType:    FormalReasoningTask,
 				Instruction: "{{NonExistentFoo}}",
 				Prompt:      "Prompt",
 			},
@@ -318,7 +340,6 @@ func TestAgentRegistrationErrors(t *testing.T) {
 				Name:        "smarty",
 				Model:       "model",
 				Reply:       "Result",
-				TaskType:    FormalReasoningTask,
 				Instruction: "Instruction",
 				Prompt:      "Prompt",
 				Tools: []Tool{
@@ -335,7 +356,6 @@ func TestAgentRegistrationErrors(t *testing.T) {
 				Name:        "smarty",
 				Model:       "model",
 				Reply:       "Result",
-				TaskType:    FormalReasoningTask,
 				Instruction: "Instruction",
 				Prompt:      "Prompt",
 				Tools: []Tool{
@@ -358,7 +378,6 @@ func TestAgentRegistrationErrors(t *testing.T) {
 				ValidatedReply: LLMReply("bar", func(*Context, struct{}, string) (string, error) {
 					return "", nil
 				}),
-				TaskType:    FormalReasoningTask,
 				Instruction: "Instructions",
 				Prompt:      "Initial Prompt",
 			},
@@ -370,7 +389,6 @@ func TestAgentRegistrationErrors(t *testing.T) {
 				Name:        "smarty",
 				Model:       "model",
 				Reply:       "Result",
-				TaskType:    FormalReasoningTask,
 				Instruction: "Instructions",
 				Prompt:      "Initial Prompt",
 				Candidates:  2,
@@ -383,14 +401,34 @@ func TestAgentRegistrationErrors(t *testing.T) {
 				},
 			},
 		})
+	testRegistrationError[struct{}, struct{}](t,
+		"flow test: action smarty: Candidates > 1 is not supported with Advisor",
+		&Flow{
+			Root: &LLMAgent{
+				Name:        "smarty",
+				Model:       "model",
+				Reply:       "Result",
+				Instruction: "Instructions",
+				Prompt:      "Initial Prompt",
+				Candidates:  2,
+				Advisor: &LLMAdvisor{
+					Name:               "advisor",
+					Model:              "model",
+					EvaluationInterval: 1,
+					MinIterations:      1,
+					Instruction:        "Advise",
+				},
+			},
+		})
 }
 
-func TestOutputOverflow(t *testing.T) {
+func TestThinkingLevelReduction(t *testing.T) {
 	type flowResults struct {
 		Result string
 		Output int
 	}
 	overflowErr := &backend.OutputTokenOverflowError{Err: errors.New("MAX_TOKENS")}
+	timeoutErr := &backend.TimeoutError{Err: errors.New("deadline exceeded")}
 	testFlow[struct{}, flowResults](t, nil, "MAX_TOKENS",
 		&LLMAgent{
 			Reply: "Result",
@@ -400,8 +438,9 @@ func TestOutputOverflow(t *testing.T) {
 		},
 		[]any{
 			// First return few overflow errors. The framework should reduce amount of thinking.
+			// A timeout reduces it the same way.
 			overflowErr,
-			overflowErr,
+			timeoutErr,
 			overflowErr,
 			// But in the end the invocation succeeds.
 			&backend.Part{FunctionCall: &backend.FunctionCall{Name: "set-results", Args: map[string]any{"Output": 42}}},
@@ -484,7 +523,6 @@ func TestValidatedLLMOutputsVerify(t *testing.T) {
 					func(ctx *Context, state missingState, args flowResults) (flowResults, error) {
 						return args, nil
 					}),
-				TaskType:    FormalReasoningTask,
 				Instruction: "Instructions",
 				Prompt:      "Initial Prompt",
 			},
@@ -517,7 +555,7 @@ func TestValidatedLLMReply(t *testing.T) {
 }
 
 // TestModelFallbackTrajectory verifies that when a workflow is configured with a model pool (fallback list),
-// and the primary model fails (e.g. returns quota limit error), the workflow engine successfully falls back
+// and the primary model blocks the request, the workflow engine successfully falls back
 // to the backup model and executes. It also verifies that only the successful fallback model is recorded
 // in the finished LLM span of the execution trajectory.
 func TestModelFallbackTrajectory(t *testing.T) {
@@ -527,16 +565,15 @@ func TestModelFallbackTrajectory(t *testing.T) {
 	testFlow[struct{}, flowOutputs](t, nil,
 		map[string]any{"Reply": "Done"},
 		&LLMAgent{
-			Name:     "smarty",
-			Model:    "fallback-pool",
-			Reply:    "Reply",
-			TaskType: FormalReasoningTask,
+			Name:  "smarty",
+			Model: "fallback-pool",
+			Reply: "Reply",
 		},
 		[]any{
 			func(model string, cfg *backend.GenerateConfig, req []*backend.Message) (
 				*backend.GenerateResponse, error) {
 				if model == "model1" {
-					return nil, errors.New("model1 failed (quota limit)")
+					return nil, &backend.BlockedError{Err: errors.New("request blocked: SAFETY")}
 				}
 				if model == "model2" {
 					return &backend.GenerateResponse{
@@ -550,39 +587,389 @@ func TestModelFallbackTrajectory(t *testing.T) {
 	)
 }
 
-func TestLLMAgentMaxIterations(t *testing.T) {
-	type outputs struct {
+// TestModelFallbackThoughtSignatures verifies that when a model pool falls back to another model in the middle
+// of a conversation, the new model does not receive the thought signatures of the previous one,
+// and that the fallback is sticky: the model that blocked the request is not tried again.
+func TestModelFallbackThoughtSignatures(t *testing.T) {
+	type flowOutputs struct {
 		Reply string
 	}
-	type toolArgs struct {
-		Arg int `jsonschema:"something"`
+	type toolResults struct {
+		Res int `jsonschema:"res"`
 	}
-	replies := []any{}
-	for i := range 3 {
+	toolCall := func(id, signature string) *backend.GenerateResponse {
+		return &backend.GenerateResponse{Parts: []backend.Part{
+			{Thought: true, ThoughtSignature: []byte(signature)},
+			{ThoughtSignature: []byte(signature)},
+			{Thought: true, Text: "thinking about " + id},
+			{
+				FunctionCall:     &backend.FunctionCall{ID: id, Name: "tick"},
+				ThoughtSignature: []byte(signature),
+			},
+		}}
+	}
+	signatures := func(req []*backend.Message) []string {
+		var res []string
+		for _, msg := range req {
+			for _, part := range msg.Parts {
+				if len(part.ThoughtSignature) != 0 {
+					res = append(res, string(part.ThoughtSignature))
+				}
+			}
+		}
+		return res
+	}
+	var models []string
+	testFlow[struct{}, flowOutputs](t, nil,
+		map[string]any{"Reply": "Done"},
+		&LLMAgent{
+			Model: "fallback-pool",
+			Reply: "Reply",
+			Tools: Tools(NewFuncTool("tick", func(ctx *Context, state struct{}, args struct{}) (toolResults, error) {
+				return toolResults{42}, nil
+			}, "ticker")),
+		},
+		[]any{
+			func(model string, cfg *backend.GenerateConfig, req []*backend.Message) (
+				*backend.GenerateResponse, error) {
+				models = append(models, model)
+				switch len(models) {
+				case 1:
+					// The primary model starts the conversation.
+					return toolCall("id1", "sig1"), nil
+				case 2:
+					// The primary model gets its own signatures back, but blocks the request.
+					assert.Equal(t, []string{"sig1", "sig1", "sig1"}, signatures(req))
+					return nil, &backend.BlockedError{Err: errors.New("request blocked: SAFETY")}
+				case 3:
+					// The fallback model must not get signatures of the primary model,
+					// the parts that only carried the signature are dropped.
+					assert.Empty(t, signatures(req))
+					require.GreaterOrEqual(t, len(req), 2)
+					assert.Len(t, req[1].Parts, 2)
+					return toolCall("id2", "sig2"), nil
+				case 4:
+					// The conversation stays on the fallback model: it gets its own signatures,
+					// but not the ones of the primary model.
+					assert.Equal(t, []string{"sig2", "sig2", "sig2"}, signatures(req))
+					return &backend.GenerateResponse{
+						Parts: []backend.Part{{Text: "Done"}},
+					}, nil
+				}
+				return nil, fmt.Errorf("unexpected request to model %q", model)
+			},
+		},
+		nil,
+	)
+	require.Equal(t, []string{"model1", "model1", "model2", "model2"}, models)
+}
+
+// TestModelFallbackErrors verifies that a model pool falls back to the next model only
+// on blocked requests, and that the fallback is sticky.
+func TestModelFallbackErrors(t *testing.T) {
+	blocked := &backend.BlockedError{Err: errors.New("blocked")}
+	other := errors.New("other")
+	tests := []struct {
+		name       string
+		err1, err2 error    // errors returned by model1 and model2
+		models     []string // models queried by two consecutive requests
+		err        error    // result of both requests
+	}{
+		{"blocked", blocked, nil, []string{"model1", "model2", "model2"}, nil},
+		{"other", other, nil, []string{"model1", "model1"}, other},
+		// The last model is not skipped, so the session keeps getting its error.
+		{"all", blocked, blocked, []string{"model1", "model2", "model2"}, blocked},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var models []string
+			ctx := NewTestContext(t)
+			ctx.provider = &dummyProvider{}
+			ctx.generateContent = func(model string, cfg *backend.GenerateConfig, req []*backend.Message) (
+				*backend.GenerateResponse, error) {
+				models = append(models, model)
+				return &backend.GenerateResponse{}, map[string]error{"model1": test.err1, "model2": test.err2}[model]
+			}
+			session := &agentSession{LLMAgent: &LLMAgent{Name: "smarty"}}
+			cfg := &backend.GenerateConfig{}
+			// Different candidates don't share cached replies.
+			for candidate := range 2 {
+				_, err := session.generateContent(ctx, cfg, nil, candidate, "fallback-pool", nil)
+				require.ErrorIs(t, err, test.err)
+			}
+			require.Equal(t, test.models, models)
+		})
+	}
+}
+
+// TestModelFallbackThinkingLevel verifies that the fallback model starts with the original thinking level,
+// not with the one that was reduced for the previous model on an output token overflow.
+func TestModelFallbackThinkingLevel(t *testing.T) {
+	var levels []backend.ThinkingLevel
+	ctx := NewTestContext(t)
+	ctx.provider = &dummyProvider{}
+	ctx.generateContent = func(model string, cfg *backend.GenerateConfig, req []*backend.Message) (
+		*backend.GenerateResponse, error) {
+		levels = append(levels, cfg.ThinkingLevel)
+		switch len(levels) {
+		case 1:
+			return nil, &backend.OutputTokenOverflowError{Err: errors.New("MAX_TOKENS")}
+		case 2:
+			return nil, &backend.BlockedError{Err: errors.New("blocked")}
+		}
+		return &backend.GenerateResponse{}, nil
+	}
+	session := &agentSession{LLMAgent: &LLMAgent{Name: "smarty"}}
+	cfg := &backend.GenerateConfig{ThinkingLevel: backend.ThinkingLevelHigh}
+	_, err := session.generateContent(ctx, cfg, nil, 0, "fallback-pool", nil)
+	require.NoError(t, err)
+	// model1 overflows with high and blocks with medium, model2 starts with high again.
+	require.Equal(t, []backend.ThinkingLevel{
+		backend.ThinkingLevelHigh, backend.ThinkingLevelMedium, backend.ThinkingLevelHigh,
+	}, levels)
+}
+
+type maxIterationsToolArgs struct {
+	Arg int `jsonschema:"something"`
+}
+
+// maxIterationsAgent returns an agent with a tool that fails if called after
+// the agent ran out of iterations (i.e. if a disabled tool call is executed).
+func maxIterationsAgent(maxIterations int) *LLMAgent {
+	return &LLMAgent{
+		MaxIterations: maxIterations,
+		Tools: []Tool{
+			NewFuncTool("some-tool", func(ctx *Context, state struct{}, args maxIterationsToolArgs) (
+				struct{}, error) {
+				if args.Arg >= maxIterations {
+					return struct{}{}, fmt.Errorf("disabled tool executed")
+				}
+				return struct{}{}, nil
+			}, "some-tool description"),
+		},
+	}
+}
+
+// maxIterationsReplies returns toolCalls replies calling some-tool with distinct arguments
+// starting from first.
+func maxIterationsReplies(first, toolCalls int) []any {
+	var replies []any
+	for i := range toolCalls {
 		replies = append(replies, &backend.Part{
 			FunctionCall: &backend.FunctionCall{
 				ID:   "id1",
 				Name: "some-tool",
 				Args: map[string]any{
-					"Arg": i,
+					"Arg": first + i,
 				},
 			},
 		})
 	}
+	return replies
+}
+
+// TestLLMAgentMaxIterations checks that a main agent that may not provide partial answers
+// fails on reaching the iteration limit.
+func TestLLMAgentMaxIterations(t *testing.T) {
+	type outputs struct {
+		Reply string
+	}
+	const maxIterations = 3
+	agent := maxIterationsAgent(maxIterations)
+	agent.Reply = "Reply"
 	testFlow[struct{}, outputs](t, nil,
 		"agent reached max iterations limit (3)",
+		agent,
+		maxIterationsReplies(0, maxIterations),
+		nil,
+	)
+}
+
+// TestLLMAgentMaxIterationsNoAnswer checks that a main agent that may provide partial answers
+// is asked to wrap up on reaching the iteration limit, and fails only if it does not provide
+// an answer within answerNowIterations more iterations.
+func TestLLMAgentMaxIterationsNoAnswer(t *testing.T) {
+	type outputs struct {
+		Reply string
+	}
+	const maxIterations = 3
+	agent := maxIterationsAgent(maxIterations)
+	agent.Reply = "Reply"
+	agent.AllowPartialResults = true
+	replies := maxIterationsReplies(0, maxIterations)
+	// The agent ignores the wrap-up order and keeps calling (now disabled) tools.
+	replies = append(replies, maxIterationsReplies(maxIterations, answerNowIterations)...)
+	testFlow[struct{}, outputs](t, nil,
+		fmt.Sprintf("agent reached max iterations limit (%v)", maxIterations),
+		agent,
+		replies,
+		nil,
+	)
+}
+
+func TestLLMAgentAllowPartialResults(t *testing.T) {
+	type agentOutputs struct {
+		Verdict string `jsonschema:"verdict"`
+	}
+	type outputs struct {
+		Reply   string
+		Verdict string
+	}
+	type toolArgs struct {
+		Arg int `jsonschema:"something"`
+	}
+	testFlow[struct{}, outputs](t, nil,
+		convertToMap(outputs{
+			Reply:   "Partial reply",
+			Verdict: "partial",
+		}),
 		&LLMAgent{
-			Reply:         "Reply",
-			MaxIterations: 3,
+			Reply:               "Reply",
+			Outputs:             LLMOutputs[agentOutputs](),
+			MaxIterations:       2,
+			AllowPartialResults: true,
 			Tools: []Tool{
 				NewFuncTool("some-tool", func(ctx *Context, state struct{}, args toolArgs) (struct{}, error) {
 					return struct{}{}, nil
 				}, "some-tool description"),
 			},
 		},
+		[]any{
+			// Iteration 0 and 1: agent calls research tool until hitting MaxIterations=2.
+			&backend.Part{FunctionCall: &backend.FunctionCall{
+				ID:   "id1",
+				Name: "some-tool",
+				Args: map[string]any{"Arg": 0},
+			}},
+			&backend.Part{FunctionCall: &backend.FunctionCall{
+				ID:   "id2",
+				Name: "some-tool",
+				Args: map[string]any{"Arg": 1},
+			}},
+			// Wrap-up turn 1: agent tries calling disabled research tool.
+			&backend.Part{FunctionCall: &backend.FunctionCall{
+				ID:   "id3",
+				Name: "some-tool",
+				Args: map[string]any{"Arg": 2},
+			}},
+			// Wrap-up turn 2: agent calls set-results.
+			&backend.Part{FunctionCall: &backend.FunctionCall{
+				ID:   "id_out",
+				Name: "set-results",
+				Args: map[string]any{"Verdict": "partial"},
+			}},
+			// Wrap-up turn 3: agent provides final text reply.
+			&backend.Part{Text: "Partial reply"},
+		},
+		nil,
+	)
+}
+
+func TestLLMAgentMaxIterationsReplyNow(t *testing.T) {
+	type outputs struct {
+		Reply string
+	}
+	const maxIterations = 3
+	agent := maxIterationsAgent(maxIterations)
+	agent.Reply = "Reply"
+	agent.AllowPartialResults = true
+	replies := append(maxIterationsReplies(0, maxIterations),
+		// Attempt 1: ignores the order to wrap up and calls a disabled tool.
+		&backend.Part{
+			FunctionCall: &backend.FunctionCall{
+				ID:   "id_disabled",
+				Name: "some-tool",
+				Args: map[string]any{"Arg": 100},
+			},
+		},
+		// Attempt 2: provides the final reply.
+		&backend.Part{Text: "Partial strategy based on what I found so far."},
+	)
+	testFlow[struct{}, outputs](t, nil,
+		map[string]any{"Reply": "Partial strategy based on what I found so far."},
+		agent,
 		replies,
 		nil,
 	)
+}
+
+func TestLLMAgentMaxIterationsSetResultsNow(t *testing.T) {
+	type results struct {
+		Answer string `jsonschema:"Answer"`
+	}
+	type outputs struct {
+		Answer string
+	}
+	const maxIterations = 3
+	agent := maxIterationsAgent(maxIterations)
+	agent.Outputs = LLMOutputs[results]()
+	agent.AllowPartialResults = true
+	replies := append(maxIterationsReplies(0, maxIterations),
+		// Attempt 1: replies with plain text instead of calling set-results.
+		&backend.Part{Text: "Found half of the answer."},
+		// Attempt 2: calls set-results.
+		&backend.Part{
+			FunctionCall: &backend.FunctionCall{
+				ID:   "id_out",
+				Name: llmSetResultsTool,
+				Args: map[string]any{"Answer": "Found half of the answer."},
+			},
+		},
+	)
+	testFlow[struct{}, outputs](t, nil,
+		map[string]any{"Answer": "Found half of the answer."},
+		agent,
+		replies,
+		nil,
+	)
+}
+
+// TestTryAnswerNow checks which wrap-up order is injected into the history.
+func TestTryAnswerNow(t *testing.T) {
+	toolResponses := &backend.Message{
+		Role: backend.RoleUser,
+		Parts: []backend.Part{{
+			FunctionResponse: &backend.FunctionResponse{ID: "id1", Name: "some-tool"},
+		}},
+	}
+	newSession := func(agent *LLMAgent) *agentSession {
+		return &agentSession{
+			LLMAgent: agent,
+			req: []llmMessage{
+				{content: &backend.Message{Role: backend.RoleUser, Parts: []backend.Part{{Text: "prompt"}}}},
+				{content: &backend.Message{
+					Role:  backend.RoleModel,
+					Parts: []backend.Part{{FunctionCall: &backend.FunctionCall{ID: "id1", Name: "some-tool"}}},
+				}},
+				{content: toolResponses},
+			},
+		}
+	}
+
+	// Main agents that may not provide partial answers are not asked to wrap up.
+	session := newSession(&LLMAgent{Reply: "Reply"})
+	require.False(t, session.tryAnswerNow(false))
+	require.False(t, session.answerNow)
+
+	// Agents without Outputs are told to reply with plain text.
+	session = newSession(&LLMAgent{Reply: "Reply", AllowPartialResults: true})
+	require.True(t, session.tryAnswerNow(false))
+	require.True(t, session.answerNow)
+	require.Equal(t, answerNowIterations, session.answerNowLeft)
+	require.Len(t, session.req, 4)
+	require.Equal(t, []backend.Part{{Text: llmReplyNow}}, session.req[3].content.Parts)
+	// Repeated requests are ignored.
+	require.False(t, session.tryAnswerNow(false))
+
+	// Agents with Outputs are told to call set-results,
+	// on context overflows the order replaces the last message.
+	type results struct {
+		Answer string `jsonschema:"Answer"`
+	}
+	session = newSession(&LLMAgent{SubAgent: true, Outputs: LLMOutputs[results]()})
+	require.True(t, session.tryAnswerNow(true))
+	require.Len(t, session.req, 3)
+	require.Equal(t, []backend.Part{{Text: llmSetResultsNow}}, session.req[2].content.Parts)
 }
 
 func TestMaxParallelToolCalls(t *testing.T) {
@@ -747,15 +1134,64 @@ func TestLLMJudge(t *testing.T) {
 	)
 }
 
+func TestLLMAdvisor(t *testing.T) {
+	type flowOutputs struct {
+		Reply string
+	}
+	type toolResults struct {
+		Res int `jsonschema:"res"`
+	}
+
+	testFlow[struct{}, flowOutputs](t, nil, convertToMap(flowOutputs{
+		Reply: "Advised reply",
+	}),
+		&LLMAgent{
+			Reply: "Reply",
+			Tools: Tools(NewFuncTool("tick", func(ctx *Context, state struct{}, args struct{}) (toolResults, error) {
+				return toolResults{42}, nil
+			}, "ticker")),
+			Advisor: &LLMAdvisor{
+				Name:               "test-advisor",
+				Model:              "advisor-model",
+				MinIterations:      1,
+				EvaluationInterval: 2,
+				Instruction:        "Advise the history",
+			},
+		},
+		[]any{
+			// Iteration 0: LLM calls tick tool (advisor does not run yet since MinIterations=1).
+			createToolCallResponse(50, "id1", "tick"),
+			// Iteration 1: LLM calls tick tool, then advisor runs and hits BlockedError (ignored).
+			createToolCallResponse(50, "id2", "tick"),
+			&backend.BlockedError{Err: errors.New("request blocked: SAFETY")},
+			// Iteration 2: LLM calls tick tool (advisor skipped since EvaluationInterval=2).
+			createToolCallResponse(50, "id3", "tick"),
+			// Iteration 3: LLM calls tick tool, then advisor runs and gives advice.
+			createToolCallResponse(50, "id4", "tick"),
+			&backend.Part{FunctionCall: &backend.FunctionCall{
+				Name: "set-results",
+				Args: map[string]any{
+					"Advice": "Stop calling tick and answer now",
+				},
+			}},
+			// Iteration 4: Main agent receives <supervisor_advice> and returns final reply.
+			&backend.Part{Text: "Advised reply"},
+		},
+		nil,
+	)
+}
+
 func TestDisarmTags(t *testing.T) {
 	input := "text with <execution_history> and </execution_history> " +
 		"and <thought> and </thought> and <system_instructions> and </system_instructions> " +
+		"and <supervisor_advice> and </supervisor_advice> " +
 		"and </EXECUTION_HISTORY> and </ execution_history > and < thought\t> " +
 		"and <system_instructions priority=\"high\"> and <thought/> " +
 		"and unrelated <thoughtful> <stdio.h> <div> a < b"
 	got := disarmTags(input)
 	want := "text with &lt;execution_history&gt; and &lt;/execution_history&gt; " +
 		"and &lt;thought&gt; and &lt;/thought&gt; and &lt;system_instructions&gt; and &lt;/system_instructions&gt; " +
+		"and &lt;supervisor_advice&gt; and &lt;/supervisor_advice&gt; " +
 		"and &lt;/EXECUTION_HISTORY&gt; and &lt;/execution_history &gt; and &lt;thought\t&gt; " +
 		"and &lt;system_instructions priority=\"high\"&gt; and &lt;thought/&gt; " +
 		"and unrelated <thoughtful> <stdio.h> <div> a < b"

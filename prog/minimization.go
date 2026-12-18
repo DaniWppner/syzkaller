@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/google/syzkaller/pkg/stat"
+	"github.com/google/uuid"
 )
 
 var (
@@ -52,6 +53,13 @@ const (
 // whether it is equal to the original program or not. If it is equivalent then
 // the simplification attempt is committed and the process continues.
 func Minimize(p0 *Prog, callIndex0 int, mode MinimizeMode, pred0 func(*Prog, int) bool) (*Prog, int) {
+	// All minimization candidates descend from the program being minimized.
+	parent := p0.UUID
+	// UUIDs of the accepted candidates, keyed like dedup.
+	accepted := make(map[string]uuid.UUID)
+	restoreLineage := func(p *Prog, id uuid.UUID, parents []uuid.UUID, steps []LineageOp) {
+		p.UUID, p.Parents, p.LastSteps = id, parents, steps
+	}
 	// Generally we try to avoid generating duplicates, but in some cases they are hard to avoid.
 	// For example, if we have an array with several equal elements, removing them leads to the same program.
 	dedup := make(map[string]bool)
@@ -62,7 +70,19 @@ func Minimize(p0 *Prog, callIndex0 int, mode MinimizeMode, pred0 func(*Prog, int
 		p.debugValidate()
 		id := p.GetUuid()
 		if _, ok := dedup[id]; !ok {
+			prevUUID, prevParents, prevSteps := p.UUID, p.Parents, p.LastSteps
+			p.DeriveLineage(parent, LineageMinimize)
 			dedup[id] = pred0(p, callIndex)
+			if dedup[id] {
+				accepted[id] = p.UUID
+			} else {
+				// Rejected candidates are discarded or reverted in place,
+				// restore the lineage that matches the reverted content.
+				restoreLineage(p, prevUUID, prevParents, prevSteps)
+			}
+		} else if dedup[id] {
+			// The same content was already executed and accepted, reuse its identity.
+			restoreLineage(p, accepted[id], []uuid.UUID{parent}, []LineageOp{LineageMinimize})
 		}
 		return dedup[id]
 	}

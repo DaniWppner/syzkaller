@@ -18,7 +18,6 @@ import (
 	"github.com/google/syzkaller/pkg/subsystem"
 	_ "github.com/google/syzkaller/pkg/subsystem/lists"
 	"github.com/google/syzkaller/sys/targets"
-	"github.com/stretchr/testify/require"
 	"google.golang.org/appengine/v2/user"
 )
 
@@ -53,6 +52,7 @@ func init() {
 // Config used in tests.
 var testConfig = &GlobalConfig{
 	AccessLevel: AccessPublic,
+	CSRFSecret:  "test-csrf-secret-0123456789abcdef",
 	ACL: []*ACLItem{
 		{
 			Domain: "syzkaller.com",
@@ -644,11 +644,22 @@ var testConfig = &GlobalConfig{
 			Clients: map[string]APIClient{
 				clientAI: {Key: keyAI},
 			},
+			Managers: map[string]ConfigManager{
+				noFixBisectionManager: {
+					FixBisectionDisabled: true,
+				},
+			},
 			Repos: []KernelRepo{
 				{
 					URL:    "git://syzkaller.org/test.git",
 					Branch: "main",
 					Alias:  "main",
+				},
+				{
+					URL:     "git://syzkaller.org/linux-next.git",
+					Branch:  "master",
+					Alias:   "linux-next",
+					Rebased: true,
 				},
 			},
 			Reporting: []Reporting{
@@ -1144,8 +1155,7 @@ func TestManagerFailedBuild(t *testing.T) {
 	checkManagerBuild(c, build, nil, nil)
 
 	// Upload failed kernel build.
-	failedBuild := new(dashapi.Build)
-	*failedBuild = *build
+	failedBuild := new(*build)
 	failedBuild.ID = "id2"
 	failedBuild.KernelCommit = "kern2"
 	failedBuild.KernelCommitTitle = "failed build 1"
@@ -1181,8 +1191,7 @@ func TestManagerFailedBuild(t *testing.T) {
 	}))
 	checkManagerBuild(c, build, failedBuild, nil)
 
-	failedBuild2 := new(dashapi.Build)
-	*failedBuild2 = *failedBuild
+	failedBuild2 := new(*failedBuild)
 	failedBuild2.ID = "id5"
 	failedBuild2.KernelCommit = ""
 	failedBuild2.KernelCommitTitle = "failed build 5"
@@ -1230,28 +1239,4 @@ func compareBuilds(c *Ctx, dbBuild *Build, build *dashapi.Build) {
 	c.expectEQ(dbBuild.ID, build.ID)
 	c.expectEQ(dbBuild.KernelCommit, build.KernelCommit)
 	c.expectEQ(dbBuild.SyzkallerCommit, build.SyzkallerCommit)
-}
-
-func TestLinkifyReport(t *testing.T) {
-	input := `
- tipc_topsrv_stop net/tipc/topsrv.c:694 [inline]
- tipc_topsrv_exit_net+0x149/0x340 net/tipc/topsrv.c:715
-kernel BUG at fs/ext4/inode.c:2753!
-pkg/sentry/fsimpl/fuse/fusefs.go:278 +0x384
- kvm_vcpu_release+0x4d/0x70 arch/x86/kvm/../../../virt/kvm/kvm_main.c:3713
-	arch/x86/entry/entry_64.S:298
-[<81751700>] (show_stack) from [<8176d3e0>] (dump_stack_lvl+0x48/0x54 lib/dump_stack.c:106)
-`
-	// nolint: lll
-	output := `
- tipc_topsrv_stop <a href='https://github.com/google/syzkaller/blob/111222/net/tipc/topsrv.c#L694'>net/tipc/topsrv.c:694</a> [inline]
- tipc_topsrv_exit_net+0x149/0x340 <a href='https://github.com/google/syzkaller/blob/111222/net/tipc/topsrv.c#L715'>net/tipc/topsrv.c:715</a>
-kernel BUG at <a href='https://github.com/google/syzkaller/blob/111222/fs/ext4/inode.c#L2753'>fs/ext4/inode.c:2753</a>!
-<a href='https://github.com/google/syzkaller/blob/111222/pkg/sentry/fsimpl/fuse/fusefs.go#L278'>pkg/sentry/fsimpl/fuse/fusefs.go:278</a> +0x384
- kvm_vcpu_release+0x4d/0x70 <a href='https://github.com/google/syzkaller/blob/111222/arch/x86/kvm/../../../virt/kvm/kvm_main.c#L3713'>arch/x86/kvm/../../../virt/kvm/kvm_main.c:3713</a>
-	<a href='https://github.com/google/syzkaller/blob/111222/arch/x86/entry/entry_64.S#L298'>arch/x86/entry/entry_64.S:298</a>
-[&lt;81751700&gt;] (show_stack) from [&lt;8176d3e0&gt;] (dump_stack_lvl+0x48/0x54 <a href='https://github.com/google/syzkaller/blob/111222/lib/dump_stack.c#L106'>lib/dump_stack.c:106</a>)
-`
-	got := linkifyReport([]byte(input), "https://github.com/google/syzkaller", "111222")
-	require.Equal(t, output, string(got))
 }

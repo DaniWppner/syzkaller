@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 	_ "unsafe" // required to use go:linkname
 )
@@ -37,6 +38,77 @@ func RunCmd(timeout time.Duration, dir, bin string, args ...string) ([]byte, err
 	return Run(timeout, cmd)
 }
 
+// ErrSandboxDisabled is returned by CheckSandbox on Linux if sandboxing is turned off rather
+// than broken: the process is not running as root or SYZ_DISABLE_SANDBOXING=yes is set.
+// In this case Sandbox leaves the commands unmodified.
+// Sandboxing is not implemented on other OSes: there CheckSandbox returns nil and
+// Sandbox leaves the commands unmodified as well.
+var ErrSandboxDisabled = errors.New("sandboxing is disabled")
+
+// SandboxOption configures additional behavior for Sandbox.
+type SandboxOption func(*sandboxConfig)
+
+type sandboxConfig struct {
+	allowNet  bool
+	hostNet   bool
+	readOnly  []string
+	readWrite []string
+	env       []string
+}
+
+// SandboxAllowNet enables outbound HTTP/HTTPS/git access via the filtered network proxy.
+func SandboxAllowNet() SandboxOption {
+	return func(c *sandboxConfig) {
+		c.allowNet = true
+	}
+}
+
+// SandboxFuchsiaHostNet retains the host network namespace inside the sandbox (--share-net)
+// instead of isolating networking or routing through the filtered proxy.
+// Intended exclusively for Fuchsia tooling that cannot operate over the filtered proxy;
+// mutually exclusive with SandboxAllowNet.
+func SandboxFuchsiaHostNet() SandboxOption {
+	return func(c *sandboxConfig) {
+		c.hostNet = true
+	}
+}
+
+// SandboxMountRO mounts additional paths read-only inside the sandbox.
+func SandboxMountRO(paths ...string) SandboxOption {
+	return func(c *sandboxConfig) {
+		c.readOnly = append(c.readOnly, paths...)
+	}
+}
+
+// SandboxMountRW mounts additional paths read-write inside the sandbox.
+func SandboxMountRW(paths ...string) SandboxOption {
+	return func(c *sandboxConfig) {
+		c.readWrite = append(c.readWrite, paths...)
+	}
+}
+
+// SandboxEnv sets additional KEY=VALUE environment variables for the command
+// (cmd.Env must not be set directly on commands passed to Sandbox).
+func SandboxEnv(env ...string) SandboxOption {
+	return func(c *sandboxConfig) {
+		c.env = append(c.env, env...)
+	}
+}
+
+func parseSandboxOptions(cmd *exec.Cmd, opts []SandboxOption) (sandboxConfig, error) {
+	var cfg sandboxConfig
+	if len(cmd.Env) > 0 {
+		return cfg, errors.New("osutil.Sandbox: cmd.Env must not be set; use SandboxEnv")
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	if cfg.allowNet && cfg.hostNet {
+		return cfg, errors.New("osutil.Sandbox: SandboxAllowNet and SandboxFuchsiaHostNet are mutually exclusive")
+	}
+	return cfg, nil
+}
+
 var ErrTimeout = errors.New("timedout")
 
 // Run runs cmd with the specified timeout.
@@ -51,7 +123,7 @@ func Run(timeout time.Duration, cmd *exec.Cmd) ([]byte, error) {
 	}
 	setPdeathsig(cmd, true)
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start %v %+v: %w", cmd.Path, cmd.Args, err)
+		return nil, fmt.Errorf("failed to start %v %+v: %w", cmd.Path, cmdArgs(cmd), err)
 	}
 	done := make(chan bool)
 	timedout := make(chan bool, 1)
@@ -70,9 +142,9 @@ func Run(timeout time.Duration, cmd *exec.Cmd) ([]byte, error) {
 	err := cmd.Wait()
 	close(done)
 	if err != nil {
-		retErr := fmt.Errorf("failed to run %q: %w", cmd.Args, err)
+		retErr := fmt.Errorf("failed to run %q: %w", cmdArgs(cmd), err)
 		if <-timedout {
-			retErr = fmt.Errorf("%w after %v %q", ErrTimeout, timeout, cmd.Args)
+			retErr = fmt.Errorf("%w after %v %q", ErrTimeout, timeout, cmdArgs(cmd))
 		}
 		exitCode := cmd.ProcessState.ExitCode()
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
@@ -254,8 +326,59 @@ func MkdirAll(dir string) error {
 	return os.MkdirAll(dir, DefaultDirPerm)
 }
 
+// SandboxTempDir creates a temporary directory for tests that use Sandbox.
+// Unlike t.TempDir, which creates 0700 directories, the returned directory and
+// its per-test parent remain owned by the current user, but have 0755
+// permissions so the sandbox user can traverse and view them.
+func SandboxTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, p := range []string{filepath.Dir(dir), dir} {
+		if err := os.Chmod(p, DefaultDirPerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
 func WriteFile(filename string, data []byte) error {
 	return os.WriteFile(filename, data, DefaultFilePerm)
+}
+
+// ReadFileInRoot reads relFile confined to rootDir,
+// rejecting any path traversal or symlink that escapes rootDir (see SandboxRoot.ReadFile).
+func ReadFileInRoot(rootDir, relFile string) ([]byte, error) {
+	root, err := OpenSandboxRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(relFile)
+}
+
+// ReadDirInRoot lists directory entries of relDir confined to rootDir using os.OpenRoot,
+// rejecting any path traversal or symlink that escapes rootDir.
+func ReadDirInRoot(rootDir, relDir string) ([]os.DirEntry, error) {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := root.Open(relDir)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		// Reading a non-directory fails with different errors on different OSes
+		// (ENOTDIR on Linux, EINVAL on OpenBSD), so return a consistent one (some callers check for it).
+		if stat, statErr := f.Stat(); statErr == nil && !stat.IsDir() {
+			return nil, &fs.PathError{Op: "readdir", Path: relDir, Err: syscall.ENOTDIR}
+		}
+		return nil, err
+	}
+	return entries, nil
 }
 
 // WriteFileAtomically writes data to file filename without exposing and empty/partially-written file.

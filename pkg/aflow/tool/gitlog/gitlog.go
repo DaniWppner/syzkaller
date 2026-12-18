@@ -14,9 +14,14 @@ import (
 
 	"github.com/google/syzkaller/pkg/aflow"
 	"github.com/google/syzkaller/pkg/osutil"
+	"github.com/google/syzkaller/pkg/vcs"
 )
 
-var sinceRegex = regexp.MustCompile(`^\d+\s+(years?|months?|weeks?|days?)$`)
+var (
+	sinceRegex = regexp.MustCompile(`^\d+\s+(years?|months?|weeks?|days?)$`)
+	// Rejects values starting with '-' or containing whitespace that could smuggle CLI options.
+	revRegex = regexp.MustCompile(`^[^-\s]\S*$`)
+)
 
 func isValidSince(since string) bool {
 	return sinceRegex.MatchString(strings.TrimSpace(since))
@@ -104,7 +109,7 @@ func gitLog(ctx *aflow.Context, state state, args logArgs) (logResult, error) {
 	}
 
 	if args.CodeRegexp != "" {
-		gitArgs = append(gitArgs, "-G", args.CodeRegexp)
+		gitArgs = append(gitArgs, "-G"+args.CodeRegexp)
 	}
 	if args.SymbolName != "" {
 		if args.SourcePath == "" {
@@ -115,7 +120,7 @@ func gitLog(ctx *aflow.Context, state state, args logArgs) (logResult, error) {
 	if len(args.MessageRegexps) != 0 {
 		gitArgs = append(gitArgs, "--regexp-ignore-case", "--all-match")
 		for _, re := range args.MessageRegexps {
-			gitArgs = append(gitArgs, "--grep", re)
+			gitArgs = append(gitArgs, "--grep="+re)
 		}
 	}
 
@@ -129,7 +134,7 @@ func gitLog(ctx *aflow.Context, state state, args logArgs) (logResult, error) {
 		gitArgs = append(gitArgs, "--", args.PathPrefix)
 	}
 
-	output, err := runGit(state.KernelSrc, 10*time.Minute, gitArgs...)
+	output, err := vcs.SandboxedGit(state.KernelSrc).RunTimeout(10*time.Minute, gitArgs...)
 	if err != nil {
 		return logResult{}, gitBadCallError(err, "git log", gitAdvice{
 			Timeout: "Please specify a tighter search scope (e.g. by providing a PathPrefix).",
@@ -158,14 +163,20 @@ func gitShow(ctx *aflow.Context, state state, args showArgs) (showResult, error)
 		args.Commit = headCommit + ":" + filePath
 	}
 
-	if _, err := runGit(state.KernelSrc, time.Minute, "cat-file", "-e", commitHash+"^{commit}"); err != nil {
+	if !revRegex.MatchString(commitHash) {
+		return showResult{}, aflow.BadCallError("invalid Commit %q: it must be a git revision"+
+			" (e.g. 'HEAD', 'v6.12' or a commit hash), not a command line option", commitHash)
+	}
+
+	git := vcs.SandboxedGit(state.KernelSrc)
+	if _, err := git.RunTimeout(time.Minute, "cat-file", "-e", commitHash+"^{commit}"); err != nil {
 		return showResult{}, gitBadCallError(err, "git show", gitAdvice{
 			NotFound: fmt.Sprintf("commit %v does not exist", commitHash),
 		})
 	}
 
 	if filePath != "" {
-		out, err := runGit(state.KernelSrc, time.Minute, "ls-tree", "--name-only", commitHash, "--", filePath)
+		out, err := git.RunTimeout(time.Minute, "ls-tree", "--name-only", commitHash, "--", filePath)
 		if err != nil {
 			return showResult{}, gitBadCallError(err, "git show", gitAdvice{})
 		}
@@ -183,7 +194,7 @@ func gitShow(ctx *aflow.Context, state state, args showArgs) (showResult, error)
 		gitArgs = append(gitArgs, "--", args.File)
 	}
 
-	output, err := runGit(state.KernelSrc, 5*time.Minute, gitArgs...)
+	output, err := git.RunTimeout(5*time.Minute, gitArgs...)
 	if err != nil {
 		return showResult{}, gitBadCallError(err, "git show", gitAdvice{
 			Timeout: "Consider specifying a different commit.",
@@ -207,7 +218,7 @@ func gitBlame(ctx *aflow.Context, state state, args blameArgs) (blameResult, err
 	args.End = max(args.End, args.Start)
 	args.End = min(args.End, args.Start+maxOutputLines)
 	lineRange := fmt.Sprintf("%d,%d", args.Start, args.End)
-	output, err := runGit(state.KernelSrc, 5*time.Minute,
+	output, err := vcs.SandboxedGit(state.KernelSrc).RunTimeout(5*time.Minute,
 		"blame", "-s", "-L", lineRange, "--abbrev=12", headCommit, "--", args.File)
 	if err != nil {
 		return blameResult{}, gitBadCallError(err, "git blame", gitAdvice{
@@ -260,13 +271,4 @@ func isBadCall(output []byte) bool {
 		bytes.Contains(output, []byte("no match")) ||
 		bytes.Contains(output, []byte("has only")) ||
 		bytes.Contains(output, []byte("no such path"))
-}
-
-func runGit(dir string, timeout time.Duration, args ...string) ([]byte, error) {
-	cmd := osutil.Command("git", args...)
-	cmd.Dir = dir
-	if err := osutil.Sandbox(cmd, true, true); err != nil {
-		return nil, err
-	}
-	return osutil.Run(timeout, cmd)
 }

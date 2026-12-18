@@ -83,6 +83,29 @@ type InstanceConfig struct {
 
 var metadataURL = "http://metadata.google.internal/computeMetadata/v1/"
 
+// Labels of the GCE images created by syzkaller.
+const (
+	// LabelAutoDelete marks images that may be deleted by an external cleanup job
+	// once their LabelLastActive is older than StaleImageAge.
+	LabelAutoDelete = "syz-auto-delete"
+	// LabelLastActive holds the time (in LastActiveTimeFormat) when the image was last known to be in use.
+	LabelLastActive = "syz-last-active"
+	// LastActiveTimeFormat is a fixed-width UTC timestamp, so that lexicographic order of label values
+	// matches chronological order. Label values may only contain lowercase letters, digits, '_' and '-'.
+	LastActiveTimeFormat = "20060102-150405"
+	// StaleImageAge is for how long an image with LabelAutoDelete must stay unused
+	// (i.e. its LabelLastActive must not be refreshed) before a cleanup job may delete it.
+	StaleImageAge = 12 * time.Hour
+	// LabelImageHash holds a hash of the image file the GCE image was created from,
+	// it allows to reuse the GCE image if the file has not changed.
+	LabelImageHash = "syz-image-hash"
+)
+
+// LastActiveLabelValue returns the LabelLastActive value for the given time.
+func LastActiveLabelValue(t time.Time) string {
+	return t.UTC().Format(LastActiveTimeFormat)
+}
+
 func NewContext(customZoneID, customProjectID string) (*Context, error) {
 	ctx := &Context{
 		apiRateGate:    time.NewTicker(time.Second).C,
@@ -183,9 +206,6 @@ func (ctx *Context) newZoneList(computeZoneList *compute.ZoneList) (zl zoneList)
 
 func (ctx *Context) CreateInstance(cfg *InstanceConfig) (ip, zone string, err error) {
 	prefix := "https://www.googleapis.com/compute/v1/projects/" + ctx.ProjectID
-	sshkeyAttr := "syzkaller:" + cfg.SSHKey
-	oneAttr := "1"
-	falseAttr := false
 	instance := &compute.Instance{
 		Name:        cfg.Name,
 		Description: "syzkaller worker",
@@ -205,11 +225,11 @@ func (ctx *Context) CreateInstance(cfg *InstanceConfig) (ip, zone string, err er
 			Items: []*compute.MetadataItems{
 				{
 					Key:   "ssh-keys",
-					Value: &sshkeyAttr,
+					Value: new("syzkaller:" + cfg.SSHKey),
 				},
 				{
 					Key:   "serial-port-enable",
-					Value: &oneAttr,
+					Value: new("1"),
 				},
 			},
 		},
@@ -221,7 +241,7 @@ func (ctx *Context) CreateInstance(cfg *InstanceConfig) (ip, zone string, err er
 			},
 		},
 		Scheduling: &compute.Scheduling{
-			AutomaticRestart:  &falseAttr,
+			AutomaticRestart:  new(false),
 			Preemptible:       cfg.Preemptible,
 			OnHostMaintenance: "TERMINATE",
 		},
@@ -304,9 +324,12 @@ retry:
 }
 
 func diskSizeGB(machineType string) int {
-	if strings.HasPrefix(machineType, "c4a-") {
-		// For C4A machines, the only available disk type is "Hyperdisk Balanced",
-		// which must be >= 10GB.
+	prefixes := []string{"c4-", "c4a-", "c4d-", "n4-", "n4a-", "n4d-"}
+	if slices.ContainsFunc(prefixes, func(prefix string) bool {
+		return strings.HasPrefix(machineType, prefix)
+	}) {
+		// For 4th-gen GCE machine series, the only available boot disk type is
+		// "Hyperdisk Balanced", which must be >= 10GB.
 		return 10
 	}
 	// Use the default value.
@@ -319,8 +342,7 @@ func (ctx *Context) DeleteInstance(name, zone string, wait bool) error {
 		op, err = ctx.computeService.Instances.Delete(ctx.ProjectID, zone, name).Do()
 		return
 	})
-	var apiErr *googleapi.Error
-	if errors.As(err, &apiErr) && apiErr.Code == 404 {
+	if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == 404 {
 		// Instance doesn't exist.
 		return nil
 	}
@@ -377,7 +399,7 @@ func (ctx *Context) IsInstanceRunning(name, zone string) bool {
 	return inst.Status == "RUNNING"
 }
 
-func (ctx *Context) CreateImage(imageName, gcsFile, OS string) error {
+func (ctx *Context) CreateImage(imageName, gcsFile, OS string, labels map[string]string) error {
 	var features []*compute.GuestOsFeature
 	if OS == targets.Linux {
 		features = []*compute.GuestOsFeature{
@@ -395,6 +417,7 @@ func (ctx *Context) CreateImage(imageName, gcsFile, OS string) error {
 			"https://www.googleapis.com/compute/v1/projects/vm-options/global/licenses/enable-vmx",
 		},
 		GuestOsFeatures: features,
+		Labels:          labels,
 	}
 	var op *compute.Operation
 	err := ctx.apiCall(func() (err error) {
@@ -418,14 +441,49 @@ func (ctx *Context) CreateImage(imageName, gcsFile, OS string) error {
 	return nil
 }
 
+// GetImage returns the image with the given name, or nil if it does not exist.
+func (ctx *Context) GetImage(imageName string) (*compute.Image, error) {
+	var image *compute.Image
+	err := ctx.apiCall(func() (err error) {
+		image, err = ctx.computeService.Images.Get(ctx.ProjectID, imageName).Do()
+		return
+	})
+	if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == 404 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get image: %w", err)
+	}
+	return image, nil
+}
+
+// SetImageLabels replaces the labels of the image (as returned by GetImage) with the given ones.
+func (ctx *Context) SetImageLabels(image *compute.Image, labels map[string]string) error {
+	req := &compute.GlobalSetLabelsRequest{
+		LabelFingerprint: image.LabelFingerprint,
+		Labels:           labels,
+	}
+	var op *compute.Operation
+	err := ctx.apiCall(func() (err error) {
+		op, err = ctx.computeService.Images.SetLabels(ctx.ProjectID, image.Name, req).Do()
+		return
+	})
+	if err != nil {
+		return fmt.Errorf("failed to set image labels: %w", err)
+	}
+	if err := ctx.waitForGlobalCompletion("set image labels", op.Name, false); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (ctx *Context) DeleteImage(imageName string) error {
 	var op *compute.Operation
 	err := ctx.apiCall(func() (err error) {
 		op, err = ctx.computeService.Images.Delete(ctx.ProjectID, imageName).Do()
 		return
 	})
-	var apiErr *googleapi.Error
-	if errors.As(err, &apiErr) && apiErr.Code == 404 {
+	if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == 404 {
 		return nil
 	}
 	if err != nil {

@@ -26,6 +26,7 @@ import (
 	"github.com/google/syzkaller/vm"
 	"github.com/google/syzkaller/vm/dispatcher"
 	"github.com/google/syzkaller/vm/vmimpl"
+	"github.com/google/uuid"
 )
 
 type Result struct {
@@ -502,6 +503,7 @@ func (ctx *reproContext) concatenateProgs(entries []*prog.LogEntry, dur time.Dur
 	}
 	p := &prog.Prog{
 		Target: entries[0].P.Target,
+		UUID:   uuid.New(),
 	}
 	for _, entry := range entries {
 		p.Calls = append(p.Calls, entry.P.Calls...)
@@ -1084,8 +1086,14 @@ func (stats *Stats) FullLog() []byte {
 	if stats == nil {
 		return nil
 	}
-	return []byte(fmt.Sprintf("Extracting prog: %v\nMinimizing prog: %v\n"+
-		"Simplifying prog options: %v\nExtracting C: %v\nSimplifying C: %v\n\n\n%s",
+	return []byte(fmt.Sprintf(`Extracting prog: %v
+Minimizing prog: %v
+Simplifying prog options: %v
+Extracting C: %v
+Simplifying C: %v
+
+
+%s`,
 		stats.ExtractProgTime, stats.MinimizeProgTime,
 		stats.SimplifyProgTime, stats.ExtractCTime, stats.SimplifyCTime, stats.Log))
 }

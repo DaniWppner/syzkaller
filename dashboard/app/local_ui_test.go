@@ -72,6 +72,7 @@ func TestLocalUI(t *testing.T) {
 		t.Logf("request: %v", url)
 		req, err := c.inst.NewRequest(r.Method, url, r.Body)
 		require.NoError(t, err)
+		req.Host = r.Host
 		req.Header = r.Header
 		req.Header.Add("X-Appengine-User-IP", "127.0.0.1")
 		req = req.WithContext(c.transformContext(req.Context()))
@@ -88,6 +89,7 @@ func TestLocalUI(t *testing.T) {
 
 var localUIConfig = &GlobalConfig{
 	AccessLevel:         AccessPublic,
+	CSRFSecret:          "local-ui-csrf-secret-0123456789ab",
 	DefaultNamespace:    "upstream",
 	DungeonNamespace:    "upstream",
 	AnalyticsTrackingID: "UA-TEST-12345",
@@ -140,11 +142,12 @@ const (
 	localUIPassword       = "localuipasswordlocaluipasswordlocaluipassword"
 	localUIGlobalClient   = "local_ui_global_client"
 	localUIGlobalPassword = "localuiglobalpasswordlocaluiglobalpasswordlocaluiglobalpassword"
+	localUIKASANBugTitle  = "KASAN: slab-use-after-free Write in nr_neigh_put"
 )
 
 func populateBuildsAndCrashes(t *testing.T, client *apiClient) {
 	bugTitles := []string{
-		"KASAN: slab-use-after-free Write in nr_neigh_put",
+		localUIKASANBugTitle,
 		"KCSAN: data-race in mISDN_ioctl / mISDN_read",
 		"WARNING in raw_ioctl",
 	}
@@ -233,7 +236,7 @@ func populateLocalUIDB(t *testing.T, c *Ctx) {
 		})
 	}
 
-	var lastBugExtID string
+	var kasanBugExtID string
 	for i := range 4 {
 		t.Logf("polling bugs iteration %v", i)
 		respBugs, err := globalClient.ReportingPollBugs("email")
@@ -245,7 +248,9 @@ func populateLocalUIDB(t *testing.T, c *Ctx) {
 		}
 		var fixCommits []dashapi.Commit
 		for _, rep := range respBugs.Reports {
-			lastBugExtID = rep.ID
+			if rep.Title == localUIKASANBugTitle {
+				kasanBugExtID = rep.ID
+			}
 			isFixed := false
 			for _, bug := range fixedBugs {
 				if rep.Title == bug.Title {
@@ -323,7 +328,8 @@ func populateLocalUIDB(t *testing.T, c *Ctx) {
 		},
 	})
 	jobID1 := resp.ID
-	jobID2 := c.createAIJob(lastBugExtID, string(ai.WorkflowPatching), "")
+	// Patches are generated only for public bugs.
+	jobID2 := c.createAIJob(kasanBugExtID, string(ai.WorkflowPatching), "")
 
 	seq := 1
 	ts := c.mockedTime
@@ -488,6 +494,8 @@ func populateLocalUIDB(t *testing.T, c *Ctx) {
 		})
 	}
 
+	populateLocalUIRootCause(t, c, globalClient, kasanBugExtID)
+
 	// This should be last so that the app allows creation of all job types.
 	globalClient.AIJobPoll(&dashapi.AIJobPollReq{
 		AgentName:    "agent-local-ui",
@@ -500,8 +508,55 @@ func populateLocalUIDB(t *testing.T, c *Ctx) {
 			{Type: ai.WorkflowAssessmentSecurity, Name: string(ai.WorkflowAssessmentSecurity)},
 			{Type: ai.WorkflowRepro, Name: string(ai.WorkflowRepro)},
 			{Type: ai.WorkflowReproC, Name: string(ai.WorkflowReproC)},
+			{Type: ai.WorkflowBisectCause, Name: string(ai.WorkflowBisectCause)},
+			{Type: ai.WorkflowBisectFix, Name: string(ai.WorkflowBisectFix)},
 		},
 	})
+}
+
+// populateLocalUIRootCause adds a finished assessment-security job with a root cause analysis.
+func populateLocalUIRootCause(t *testing.T, c *Ctx, client *apiClient, bugExtID string) {
+	require.NotEmpty(t, bugExtID)
+	bug, _, _ := c.loadBug(bugExtID)
+	// Use a real kernel tree, so that source references in the analysis lead somewhere.
+	jobID, err := bugJobCreate(c.ctx, string(ai.WorkflowAssessmentSecurity), ai.WorkflowAssessmentSecurity, bug,
+		map[string]any{
+			"KernelRepo":   "git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
+			"KernelCommit": "v6.12",
+		})
+	require.NoError(t, err)
+	// The analysis is usually in Markdown, which uses backticks for code.
+	// Backticks can't be used in raw string literals, so we use single quotes instead.
+	analysis := strings.ReplaceAll(`### Root Cause Analysis
+
+#### 1. Use-after-free in **'bar()'** ('mm/slub.c')
+
+1. 'foo()' frees the object ('mm/slub.c:100').
+2. 'bar()' still uses it afterwards (mm/slub.c:200):
+   '''c
+   obj->field = 1;
+   '''
+
+#### 2. Crash site ('mm/slub.c:300-320')
+
+'''
+bar+0x10/0x20 mm/slub.c:310
+'''
+In 'mm/slub.c', 'bar()' does not take a reference:
+'''c
+static void bar(struct obj *obj)
+{
+	obj->field = 1;
+}
+'''`, "'", "`")
+	require.NoError(t, client.AIJobDone(&dashapi.AIJobDoneReq{
+		ID: jobID,
+		Results: map[string]any{
+			"Exploitable":       true,
+			"RootCauseSummary":  "foo() frees the object, but bar() still uses it afterwards.",
+			"RootCauseAnalysis": analysis,
+		},
+	}))
 }
 
 // Advance the timer with random duration. Return the (copied) old time.

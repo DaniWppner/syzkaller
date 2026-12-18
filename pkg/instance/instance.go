@@ -6,6 +6,7 @@
 package instance
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,11 +32,19 @@ import (
 	"github.com/google/syzkaller/vm"
 )
 
+type TestOpts struct {
+	CollectCoverage bool
+	// ConsoleOnlyCrash restricts crash detection in raw C runs to kernel console
+	// output (vmimpl.OutputConsole), ignoring command stdout/stderr.
+	// Do not set this for runs that rely on userspace-printed reports such as kmemleak.
+	ConsoleOnlyCrash bool
+}
+
 type Env interface {
 	BuildSyzkaller(string, string) (string, error)
 	CleanKernel(*BuildKernelConfig) error
 	BuildKernel(*BuildKernelConfig) (string, build.ImageDetails, error)
-	Test(numVMs int, reproSyz, reproOpts, reproC []byte, collectCoverage bool) ([]EnvTestResult, error)
+	Test(numVMs int, reproSyz, reproOpts, reproC []byte, opts TestOpts) ([]EnvTestResult, error)
 }
 
 type env struct {
@@ -51,10 +60,14 @@ type BuildKernelConfig struct {
 	LinkerBin    string
 	CcacheBin    string
 	UserspaceDir string
+	// Optional VM image used to build the kernel, needed for some cross-compilation targets.
+	BuilderImage string
 	CmdlineFile  string
 	SysctlFile   string
 	KernelConfig []byte
 	BuildCPUs    int
+	// Extra KEY=VALUE environment variables for the kernel build.
+	Env []string
 }
 
 func NewEnv(cfg *mgrconfig.Config, buildSem, testSem *osutil.Semaphore) (Env, error) {
@@ -144,17 +157,19 @@ func (env *env) buildParamsFromCfg(buildCfg *BuildKernelConfig) build.Params {
 		TargetOS:     env.cfg.TargetOS,
 		TargetArch:   env.cfg.TargetVMArch,
 		VMType:       env.cfg.Type,
-		KernelDir:    env.cfg.KernelSrc,
+		KernelDir:    cmp.Or(env.cfg.KernelBuildSrc, env.cfg.KernelSrc),
 		OutputDir:    filepath.Join(env.cfg.Workdir, "image"),
 		Make:         buildCfg.MakeBin,
 		Compiler:     buildCfg.CompilerBin,
 		Linker:       buildCfg.LinkerBin,
 		Ccache:       buildCfg.CcacheBin,
 		UserspaceDir: buildCfg.UserspaceDir,
+		BuilderImage: buildCfg.BuilderImage,
 		CmdlineFile:  buildCfg.CmdlineFile,
 		SysctlFile:   buildCfg.SysctlFile,
 		Config:       buildCfg.KernelConfig,
 		BuildCPUs:    buildCfg.BuildCPUs,
+		Env:          buildCfg.Env,
 	}
 }
 
@@ -262,7 +277,7 @@ func (err *CrashError) Error() string {
 // Test boots numVMs VMs, tests basic kernel operation, and optionally tests the provided reproducer.
 // *TestError is returned if there is a problem with kernel/image (crash, reboot loop, etc).
 // *CrashError is returned if the reproducer crashes kernel.
-func (env *env) Test(numVMs int, reproSyz, reproOpts, reproC []byte, collectCoverage bool) ([]EnvTestResult, error) {
+func (env *env) Test(numVMs int, reproSyz, reproOpts, reproC []byte, opts TestOpts) ([]EnvTestResult, error) {
 	if env.testSem != nil {
 		env.testSem.Wait()
 		defer env.testSem.Signal()
@@ -297,15 +312,15 @@ func (env *env) Test(numVMs int, reproSyz, reproOpts, reproC []byte, collectCove
 	res := make(chan EnvTestResult, numVMs)
 	for i := range numVMs {
 		inst := &inst{
-			cfg:             env.cfg,
-			optionalFlags:   env.optionalFlags,
-			reporter:        reporter,
-			vmPool:          vmPool,
-			vmIndex:         i,
-			reproSyz:        reproSyz,
-			reproOpts:       reproOpts,
-			reproC:          reproC,
-			collectCoverage: collectCoverage,
+			cfg:           env.cfg,
+			optionalFlags: env.optionalFlags,
+			reporter:      reporter,
+			vmPool:        vmPool,
+			vmIndex:       i,
+			reproSyz:      reproSyz,
+			reproOpts:     reproOpts,
+			reproC:        reproC,
+			opts:          opts,
 		}
 		go func() { res <- inst.test() }()
 	}
@@ -317,16 +332,16 @@ func (env *env) Test(numVMs int, reproSyz, reproOpts, reproC []byte, collectCove
 }
 
 type inst struct {
-	cfg             *mgrconfig.Config
-	optionalFlags   bool
-	reporter        *report.Reporter
-	vmPool          *vm.Pool
-	vm              *vm.Instance
-	vmIndex         int
-	reproSyz        []byte
-	reproOpts       []byte
-	reproC          []byte
-	collectCoverage bool
+	cfg           *mgrconfig.Config
+	optionalFlags bool
+	reporter      *report.Reporter
+	vmPool        *vm.Pool
+	vm            *vm.Instance
+	vmIndex       int
+	reproSyz      []byte
+	reproOpts     []byte
+	reproC        []byte
+	opts          TestOpts
 }
 
 type EnvTestResult struct {
@@ -361,7 +376,7 @@ func (inst *inst) test() EnvTestResult {
 			}
 			if err := inst.reporter.Symbolize(rep); err != nil {
 				// TODO(dvyukov): send such errors to dashboard.
-				log.Logf(0, "failed to symbolize report: %v", err)
+				log.Logf(0, "failed to symbolize report: %v", osutil.VerboseMessage(err))
 			}
 			testErr.Report = rep
 			testErr.Title = rep.Title
@@ -448,7 +463,7 @@ func (inst *inst) testRepro() ([]byte, [][]uint64, error) {
 		out, coverage, err = transformError(execProg.RunSyzProg(inst.reproSyz, RunOptions{
 			Opts:            opts,
 			Duration:        inst.cfg.Timeouts.NoOutputRunningTime,
-			CollectCoverage: inst.collectCoverage,
+			CollectCoverage: inst.opts.CollectCoverage,
 		}))
 		if err != nil {
 			return out, coverage, err
@@ -458,7 +473,8 @@ func (inst *inst) testRepro() ([]byte, [][]uint64, error) {
 		// We should test for more than full "no output" timeout, but the problem is that C reproducers
 		// don't print anything, so we will get a false "no output" crash.
 		out, _, err = transformError(execProg.RunCProgRaw(inst.reproC, inst.cfg.Target, RunOptions{
-			Duration: inst.cfg.Timeouts.NoOutput / 2,
+			Duration:         inst.cfg.Timeouts.NoOutput / 2,
+			ConsoleOnlyCrash: inst.opts.ConsoleOnlyCrash,
 		}))
 	}
 	return out, coverage, err
@@ -478,7 +494,7 @@ func (inst *inst) csourceOptions() (csource.Options, error) {
 	// Combine repro options and default options in a way that increases chances to reproduce the crash.
 	// We always enable threaded/collide as it should be [almost] strictly better.
 	opts.Repeat, opts.Threaded = true, true
-	if inst.collectCoverage {
+	if inst.opts.CollectCoverage {
 		opts.Repeat = false
 		opts.Procs = 1
 		opts.NetReset = false
@@ -620,6 +636,9 @@ func runManagerMode(cfg *mgrconfig.Config, mode string, extraArgs ...string) (*r
 	rep := new(report.Report)
 	if err := json.Unmarshal(reportData, rep); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal test report: %w", err)
+	}
+	if rep.Type == crash.SyzFailure && len(output) != 0 {
+		rep.Output = fmt.Appendf(rep.Output, "\n\nsyz-manager output:\n%s", output)
 	}
 	return rep, nil
 }

@@ -4,35 +4,41 @@
 package triage
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/google/syzkaller/syz-cluster/pkg/api"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSelectFuzzConfigs(t *testing.T) {
-	bpf, bpfKmsan, net, fs, mainline := &api.KernelFuzzConfig{},
+	bpf, bpfKmsan, net, bt, fs, mainline := &api.KernelFuzzConfig{},
+		&api.KernelFuzzConfig{},
 		&api.KernelFuzzConfig{},
 		&api.KernelFuzzConfig{},
 		&api.KernelFuzzConfig{},
 		&api.KernelFuzzConfig{}
 	configs := []*api.FuzzTriageTarget{
 		{
-			EmailLists: []string{"bpf@list"},
-			Campaigns:  []*api.KernelFuzzConfig{bpf, bpfKmsan},
+			PathRegexps: []string{"^kernel/bpf/"},
+			Campaigns:   []*api.KernelFuzzConfig{bpf, bpfKmsan},
 		},
 		{
-			EmailLists: []string{"net@list"},
-			Campaigns:  []*api.KernelFuzzConfig{net},
+			PathRegexps:        []string{"^net/"},
+			ExcludePathRegexps: []string{"^net/bluetooth/"},
+			Campaigns:          []*api.KernelFuzzConfig{net},
 		},
 		{
-			EmailLists:  []string{"fs@list"},
+			PathRegexps: []string{"^net/bluetooth/"},
+			Campaigns:   []*api.KernelFuzzConfig{bt},
+		},
+		{
 			PathRegexps: []string{"^fs/|include/linux/fs"},
 			Campaigns:   []*api.KernelFuzzConfig{fs},
 		},
 		{
-			EmailLists: nil,
-			Campaigns:  []*api.KernelFuzzConfig{mainline},
+			Campaigns: []*api.KernelFuzzConfig{mainline},
 		},
 	}
 	tests := []struct {
@@ -41,44 +47,44 @@ func TestSelectFuzzConfigs(t *testing.T) {
 		series   *api.Series
 	}{
 		{
-			testName: "select-by-email",
-			result:   []*api.KernelFuzzConfig{net},
-			series:   &api.Series{Cc: []string{"net@list"}},
-		},
-		{
-			testName: "select-both-by-email",
-			result:   []*api.KernelFuzzConfig{bpf, bpfKmsan, net},
-			series:   &api.Series{Cc: []string{"bpf@list", "net@list"}},
-		},
-		{
-			testName: "select-by-path-only",
+			testName: "select-by-path",
 			result:   []*api.KernelFuzzConfig{fs},
-			series: &api.Series{
-				Cc: []string{"unknown@list"},
-				Patches: []api.SeriesPatch{
-					{Body: []byte("diff --git a/fs/ext4/super.c b/fs/ext4/super.c\n--- a/fs/ext4/super.c\n+++ b/fs/ext4/super.c\n")},
-				},
-			},
+			series:   makeTestSeries([]string{"fs/ext4/super.c"}),
 		},
 		{
-			testName: "select-by-email-and-path",
-			result:   []*api.KernelFuzzConfig{net, fs},
-			series: &api.Series{
-				Cc: []string{"net@list"},
-				Patches: []api.SeriesPatch{
-					{Body: []byte("diff --git a/fs/ext4/super.c b/fs/ext4/super.c\n--- a/fs/ext4/super.c\n+++ b/fs/ext4/super.c\n")},
-				},
-			},
+			testName: "select-multiple-targets",
+			result:   []*api.KernelFuzzConfig{bpf, bpfKmsan, net},
+			series:   makeTestSeries([]string{"kernel/bpf/verifier.c", "net/core/sock.c"}),
 		},
 		{
-			testName: "fallback-when-neither-matches",
+			testName: "exclude-path-regexp",
+			result:   []*api.KernelFuzzConfig{bt},
+			series:   makeTestSeries([]string{"net/bluetooth/hci.c"}),
+		},
+		{
+			testName: "exclude-and-include-path-regexp",
+			result:   []*api.KernelFuzzConfig{net, bt},
+			series:   makeTestSeries([]string{"net/bluetooth/hci.c", "net/core/sock.c"}),
+		},
+		{
+			testName: "fallback-when-unmatched",
 			result:   []*api.KernelFuzzConfig{mainline},
-			series: &api.Series{
-				Cc: []string{"unknown@list"},
-				Patches: []api.SeriesPatch{
-					{Body: []byte("diff --git a/mm/vma.c b/mm/vma.c\n--- a/mm/vma.c\n+++ b/mm/vma.c\n")},
-				},
-			},
+			series:   makeTestSeries([]string{"mm/vma.c"}),
+		},
+		{
+			testName: "fallback-when-empty",
+			result:   []*api.KernelFuzzConfig{mainline},
+			series:   makeTestSeries(nil),
+		},
+		{
+			testName: "small-stable-rc-stays-focused",
+			result:   []*api.KernelFuzzConfig{net},
+			series:   makeStableRCSeries("net/core/sock.c", api.MaxRCFocusedPatches),
+		},
+		{
+			testName: "large-stable-rc-uses-unfocused-fallback",
+			result:   []*api.KernelFuzzConfig{mainline},
+			series:   makeStableRCSeries("net/core/sock.c", api.MaxRCFocusedPatches+1),
 		},
 	}
 
@@ -185,4 +191,158 @@ func TestMergeFuzzConfigs(t *testing.T) {
 			},
 		}))
 	})
+}
+
+func TestDefaultFuzzTargetsSelection(t *testing.T) {
+	targets := api.DefaultFuzzTargets()
+	tests := []struct {
+		name           string
+		files          []string
+		wantFocus      []string
+		skipCoverCheck bool
+		wantCorpora    []string
+	}{
+		{
+			name:      "kvm",
+			files:     []string{"arch/x86/kvm/vmx/vmx.c"},
+			wantFocus: []string{api.FocusKVM},
+		},
+		{
+			name:      "kvm-arm64-not-matched-as-kvm",
+			files:     []string{"arch/arm64/kvm/sys_regs.c", "include/kvm/arm_vgic.h"},
+			wantFocus: nil,
+		},
+		{
+			name:      "io_uring",
+			files:     []string{"io_uring/io_uring.c"},
+			wantFocus: []string{api.FocusIoUring},
+		},
+		{
+			name:      "bpf",
+			files:     []string{"kernel/bpf/verifier.c"},
+			wantFocus: []string{api.FocusBPF},
+		},
+		{
+			name:      "net",
+			files:     []string{"net/ipv4/tcp.c"},
+			wantFocus: []string{api.FocusNet},
+		},
+		{
+			name:      "bluetooth-excluded-from-net",
+			files:     []string{"net/bluetooth/hci_core.c"},
+			wantFocus: []string{api.FocusBluetooth},
+		},
+		{
+			name:      "bluetooth-and-net",
+			files:     []string{"net/bluetooth/hci_core.c", "net/ipv4/tcp.c"},
+			wantFocus: []string{api.FocusBluetooth, api.FocusNet},
+		},
+		{
+			name:      "network-fs",
+			files:     []string{"fs/smb/client/cifsfs.c"},
+			wantFocus: []string{api.FocusFS, api.FocusNet},
+		},
+		{
+			name:      "local-fs",
+			files:     []string{"fs/ext4/inode.c"},
+			wantFocus: []string{api.FocusFS},
+		},
+		{
+			name:      "ocfs2-local-fs",
+			files:     []string{"fs/ocfs2/file.c"},
+			wantFocus: []string{api.FocusFS},
+		},
+		{
+			name:      "ocfs2-cluster-net-and-fs",
+			files:     []string{"fs/ocfs2/cluster/tcp.c", "fs/ocfs2/dlm/dlmdomain.c"},
+			wantFocus: []string{api.FocusFS, api.FocusNet},
+		},
+		{
+			name:      "usb",
+			files:     []string{"drivers/usb/core/hub.c"},
+			wantFocus: []string{api.FocusUSB},
+		},
+		{
+			name:      "usb-wireless-ath9k-wmi",
+			files:     []string{"drivers/net/wireless/ath/ath9k/wmi.c"},
+			wantFocus: []string{api.FocusNet, api.FocusUSB},
+		},
+		{
+			name:      "pci-wireless-ath9k-excluded-from-usb",
+			files:     []string{"drivers/net/wireless/ath/ath9k/pci.c"},
+			wantFocus: []string{api.FocusNet},
+		},
+		{
+			name:           "mm",
+			files:          []string{"mm/mmap.c"},
+			wantFocus:      []string{api.FocusMM},
+			skipCoverCheck: true,
+		},
+		{
+			name:      "mmc-and-mmiotrace-headers-not-mm",
+			files:     []string{"include/linux/mmc/host.h", "include/linux/mmiotrace.h"},
+			wantFocus: nil,
+		},
+		{
+			name:      "multi-subsystem-files",
+			files:     []string{"net/ipv4/tcp.c", "kernel/bpf/verifier.c"},
+			wantFocus: []string{api.FocusBPF, api.FocusNet},
+		},
+		{
+			name:      "matched-and-unmatched-files",
+			files:     []string{"net/ipv4/tcp.c", "kernel/sched/core.c"},
+			wantFocus: []string{api.FocusNet},
+		},
+		{
+			name: "selftest-and-doc-do-not-hijack-core-series",
+			files: []string{
+				"include/linux/spinlock.h",
+				"kernel/locking/spinlock.c",
+				"rust/kernel/sync/lock/spinlock.rs",
+				"tools/testing/selftests/bpf/bpf_experimental.h",
+				"Documentation/usb/raw-gadget.rst",
+			},
+			wantFocus: nil,
+			wantCorpora: []string{
+				"https://storage.googleapis.com/syzkaller/corpus/ci-upstream-kasan-gce-root-corpus.db",
+			},
+		},
+		{
+			name:      "fallback",
+			files:     []string{"kernel/sched/core.c", "lib/string.c"},
+			wantFocus: nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			configs := MergeKernelFuzzConfigs(SelectFuzzConfigs(makeTestSeries(tc.files), targets))
+			require.Len(t, configs, 1)
+			assert.Equal(t, tc.wantFocus, configs[0].FuzzConfig.Focus)
+			assert.Equal(t, tc.skipCoverCheck, configs[0].FuzzConfig.SkipCoverCheck)
+			assert.NotEmpty(t, configs[0].FuzzConfig.CorpusURLs)
+			if tc.wantCorpora != nil {
+				assert.Equal(t, tc.wantCorpora, configs[0].FuzzConfig.CorpusURLs)
+			}
+		})
+	}
+}
+
+func makeTestSeries(files []string) *api.Series {
+	series := &api.Series{}
+	for _, file := range files {
+		diff := fmt.Sprintf("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", file, file, file, file)
+		series.Patches = append(series.Patches, api.SeriesPatch{Body: []byte(diff)})
+	}
+	return series
+}
+
+func makeStableRCSeries(file string, numPatches int) *api.Series {
+	files := make([]string, numPatches)
+	for i := range files {
+		files[i] = file
+	}
+	series := makeTestSeries(files)
+	series.XStable = "review"
+	series.XKernelTestBranch = "linux-6.12.y"
+	return series
 }
