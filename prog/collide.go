@@ -55,7 +55,7 @@ func AssignRandomAsync(origProg *Prog, rand *rand.Rand) *Prog {
 			unassigned = consumes
 		}
 	}
-
+	prog.LastSteps = append(prog.LastSteps, LineageCollideAsync)
 	return prog
 }
 
@@ -73,6 +73,7 @@ func AssignRandomRerun(prog *Prog, rand *rand.Rand) {
 		prog.Calls[i+1].Props.Rerun = rerun
 		i++
 	}
+	prog.LastSteps = append(prog.LastSteps, LineageCollideRerun)
 }
 
 // DoubleExecCollide appends prog to itself, but lets the second part only reference resource from the first one.
@@ -95,6 +96,7 @@ func DoubleExecCollide(origProg *Prog, rand *rand.Rand) (*Prog, error) {
 		leftAsync--
 	}
 	prog.Calls = append(prog.Calls, dupCalls...)
+	prog.LastSteps = append(prog.LastSteps, LineageCollideDoubleExec)
 	return prog, nil
 }
 
@@ -127,5 +129,6 @@ func DupCallCollide(origProg *Prog, rand *rand.Rand) (*Prog, error) {
 		retCalls = append(retCalls, c)
 	}
 	prog.Calls = retCalls
+	prog.LastSteps = append(prog.LastSteps, LineageCollideDupCall)
 	return prog, nil
 }

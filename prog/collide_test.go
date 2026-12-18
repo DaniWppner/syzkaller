@@ -5,9 +5,12 @@ package prog
 
 import (
 	"math/rand"
+	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAssignRandomAsync(t *testing.T) {
@@ -209,5 +212,85 @@ dup(r2)
 			_, exists := detected[variant]
 			assert.True(t, exists)
 		}
+	}
+}
+
+func TestCollideLineage(t *testing.T) {
+	target := initTargetTest(t, "test", "64")
+	r := rand.New(rand.NewSource(0))
+	tests := []struct {
+		name      string
+		ncalls    int
+		transform func(*Prog) (*Prog, error)
+		steps     []LineageOp
+	}{
+		{
+			name:   "async",
+			ncalls: 5,
+			transform: func(p *Prog) (*Prog, error) {
+				return AssignRandomAsync(p, r), nil
+			},
+			steps: []LineageOp{LineageCollideAsync},
+		},
+		{
+			name:   "rerun",
+			ncalls: 5,
+			transform: func(p *Prog) (*Prog, error) {
+				p1 := AssignRandomAsync(p, r)
+				AssignRandomRerun(p1, r)
+				return p1, nil
+			},
+			steps: []LineageOp{LineageCollideAsync, LineageCollideRerun},
+		},
+		{
+			name:   "double-exec",
+			ncalls: 5,
+			transform: func(p *Prog) (*Prog, error) {
+				return DoubleExecCollide(p, r)
+			},
+			steps: []LineageOp{LineageCollideDoubleExec},
+		},
+		{
+			name:   "double-exec-too-big",
+			ncalls: MaxCalls/2 + 1,
+			transform: func(p *Prog) (*Prog, error) {
+				return DoubleExecCollide(p, r)
+			},
+		},
+		{
+			name:   "dup-call",
+			ncalls: 5,
+			transform: func(p *Prog) (*Prog, error) {
+				return DupCallCollide(p, r)
+			},
+			steps: []LineageOp{LineageCollideDupCall},
+		},
+		{
+			name:   "dup-call-too-small",
+			ncalls: 1,
+			transform: func(p *Prog) (*Prog, error) {
+				return DupCallCollide(p, r)
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p, err := target.Deserialize([]byte(strings.Repeat("mutate0()\n", test.ncalls)), Strict)
+			require.NoError(t, err)
+			p.DeriveLineage(uuid.New(), LineageMutateArg)
+			// Spare capacity makes an append to a shared backing array visible below.
+			p.LastSteps = append(make([]LineageOp, 0, 8), p.LastSteps...)
+			p1, err := test.transform(p)
+			assert.Equal(t, []LineageOp{LineageMutateArg, LineageInvalid}, p.LastSteps[:2])
+			if test.steps == nil {
+				assert.Error(t, err)
+				assert.Nil(t, p1)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, p.UUID, p1.UUID)
+			assert.Equal(t, p.Parents, p1.Parents)
+			assert.Equal(t, append([]LineageOp{LineageMutateArg}, test.steps...), p1.LastSteps)
+		})
 	}
 }
