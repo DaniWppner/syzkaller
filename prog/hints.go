@@ -100,6 +100,7 @@ func (m CompMap) InplaceIntersect(other CompMap) {
 // The callback must return whether we should continue substitution (true)
 // or abort the process (false).
 func (p *Prog) MutateWithHints(callIndex int, comps CompMap, exec func(p *Prog) bool) {
+	parent := p.UUID
 	p = p.Clone()
 	c := p.Calls[callIndex]
 	doMore := true
@@ -117,6 +118,8 @@ func (p *Prog) MutateWithHints(callIndex int, comps CompMap, exec func(p *Prog) 
 			// Let's just ignore such mutations.
 			return true
 		}
+		// Each executed candidate is a new program derived from the seed.
+		p.DeriveLineage(parent, LineageHint)
 		p.debugValidate()
 		doMore = exec(p)
 		return doMore

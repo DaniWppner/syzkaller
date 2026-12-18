@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/google/syzkaller/pkg/image"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -929,4 +930,38 @@ func compSet(vals ...uint64) map[uint64]map[uint64]bool {
 		m[v][1] = true
 	}
 	return m
+}
+
+func TestHintsLineage(t *testing.T) {
+	target, rs, iters := initTest(t)
+	ct := target.DefaultChoiceTable()
+	iters /= 10 // the test takes long
+	r := newRand(target, rs)
+	candidates := 0
+	for range iters {
+		p := target.Generate(rs, 5, ct)
+		if p.countArgs() > maxArgCutoff {
+			continue
+		}
+		seedUUID := p.UUID
+		seen := map[uuid.UUID]bool{seedUUID: true}
+		for j, c := range p.Calls {
+			comps := make(CompMap)
+			for v := range extractValues(c) {
+				comps.Add(1, v, r.randInt64(), true)
+			}
+			p.MutateWithHints(j, comps, func(p1 *Prog) bool {
+				assert.False(t, seen[p1.UUID], "duplicate UUID %v", p1.UUID)
+				seen[p1.UUID] = true
+				assert.Equal(t, []uuid.UUID{seedUUID}, p1.Parents)
+				assert.Equal(t, []LineageOp{LineageHint}, p1.LastSteps)
+				candidates++
+				return true
+			})
+		}
+		assert.Equal(t, seedUUID, p.UUID)
+		assert.Empty(t, p.Parents)
+		assert.Empty(t, p.LastSteps)
+	}
+	assert.NotZero(t, candidates)
 }
