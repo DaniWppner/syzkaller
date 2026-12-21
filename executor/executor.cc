@@ -373,9 +373,9 @@ struct cover_t {
 	uint32 data_size;
 	// data_end is simply data + data_size.
 	char* data_end;
-	// __tmp_copy_data is a buffer that parse_kcov_buffer needs to use
-	// it gets preallocated together with data.
-	char* __tmp_copy_data;
+	// transit_data is where parse_kcov_buffer puts the actual data stream.
+	// The only difference is this one is not RONLY. both get preallocated together at the same time.
+	char* transit_data;
 	// Currently collecting comparisons.
 	bool collect_comps;
 	// Note: On everything but darwin the first value in data is the count of
@@ -1250,7 +1250,7 @@ uint32 write_signal(flatbuffers::FlatBufferBuilder& fbb, int index, cover_t* cov
 	// Write out feedback signals.
 	// Currently it is code edges computed as xor of two subsequent basic block PCs.
 	fbb.StartVector<uint64_t>(0);
-	cover_data_t* cover_data = (cover_data_t*)(cov->pc_data);
+	const cover_data_t* cover_data = (const cover_data_t*)(cov->pc_data);
 	// Checking of data overflow is now done on parse_kcov_buffer
 	uint32 nsig = 0;
 	cover_data_t prev_pc = 0;
@@ -1314,13 +1314,20 @@ uint32 write_function_pointer_stores(flatbuffers::FlatBufferBuilder& fbb, cover_
 	auto ret_vector = fbb.CreateUninitializedVectorOfStructs<rpc::StoreFunPointerRaw>(
 	    store_count, &out_vector);
 	for (uint32 i = 0; i < store_count; i++) {
+		// parse_kcov_buffer prepared a reverse array for us that begins at
+		// cov->store_func_data and ends at
+		// (cov->store_func_data) - KCOV_ENTRY_WORD_SIZE_FUN_POINTER * store_count.
+		// Make sure that we read it back-to-front.
+
+		// doing black pointer arithmetic we move i steps backwards from store_data into
+		// the "beginning" of the current entry. (which is still backwards).
+		cover_data_t* curr_entry = store_data - (i * KCOV_ENTRY_WORD_SIZE_FUN_POINTER);
 		// This implementation creates a rpc::StoreFunPointerRaw for each entry
 		// without assuming the size of each word will necessatily be uint64
-		uint32 entry_start_index = i * KCOV_ENTRY_WORD_SIZE_FUN_POINTER;
 		out_vector[i] = rpc::StoreFunPointerRaw(
-		    store_data[entry_start_index + cov->pc_offset], // pc
-		    store_data[entry_start_index + 1], // store addr
-		    store_data[entry_start_index + 2] // stored value
+		    curr_entry[0], // pc
+		    curr_entry[-1], // store addr
+		    curr_entry[-2] // stored value
 		);
 	}
 	// TO DO: Why is this what we want to return?
@@ -1331,12 +1338,7 @@ template <typename cover_data_t>
 uint32 write_cover(flatbuffers::FlatBufferBuilder& fbb, cover_t* cov)
 {
 	uint32 cover_size = cov->pc_size;
-	cover_data_t* cover_data = (cover_data_t*)(cov->pc_data);
-	if (flag_dedup_cover) {
-		cover_data_t* end = cover_data + cover_size;
-		std::sort(cover_data, end);
-		cover_size = std::unique(cover_data, end) - cover_data;
-	}
+	const cover_data_t* cover_data = (const cover_data_t*)(cov->pc_data);
 	fbb.StartVector<uint64_t>(cover_size);
 	if (!flag_dedup_cover) {
 		// Flatbuffer arrays are written backwards, so reverse the order on our side as well.
@@ -1472,17 +1474,17 @@ void parse_kcov_buffer(cover_t* cov)
 	uint32 store_func_count = 0;
 	// cov->data is of type char*. Casting it to cover_data_t*
 	// will allow for well-aligned element iteration.
-	cover_data_t* cover_data = (cover_data_t*)(cov->data + cov->data_offset);
+	const cover_data_t* cover_data = (const cover_data_t*)(cov->data + cov->data_offset);
 	// Doing black pointer size arithmetic to figure out
 	// what is actually the last valid index in cover_data will pay out.
 	// This is because cov->data_size is the amount of readable bytes.
 	uint32 data_size_words = (cov->data_size) / sizeof(cover_data_t);
 
-	// Here __tmp_copy_data is the same preallocated buffer as the last time
-	// this thread parsed the kcov output of a syscall. We're going to take it
-	// dirty as it is and fill tmp_data with pc entries front-to-back,
-	// and back-to-front with store_func_pointer entries.
-	cover_data_t* tmp_data = (cover_data_t*)(cov->__tmp_copy_data);
+	// transit_data is the same preallocated buffer as 
+	// the last time this function got executed on the same thread.
+	// We're using it in this dirty state to fill tmp_data with pc entries
+	// front-to-back and with store_func_pointer entries back-to-front.
+	cover_data_t* tmp_data = (cover_data_t*)(cov->transit_data);
 	uint32 tmp_data_end_index = data_size_words - 1;
 
 	// Since we're starting from cov->data + cov->data_offset,
@@ -1522,32 +1524,16 @@ void parse_kcov_buffer(cover_t* cov)
 			failmsg("unknown kcov entry type", "type=%llu", (uint64)entry_type);
 		}
 	}
-	uint32 data_idx = 0;
-	uint32 store_func_start;
-
-	// copy all pc entries to the beginning of cover_data
-	for (uint32 i = 0; i < pc_count; i++) {
-		cover_data[data_idx] = tmp_data[i];
-		data_idx++;
-	}
-
-	// copy all store_func_pointer entries just after cover_data
-	store_func_start = data_idx;
-	for (uint32 i = 0; i < store_func_count; i++) {
-		uint32 curr_idx = tmp_data_end_index - (i * KCOV_ENTRY_WORD_SIZE_FUN_POINTER);
-		cover_data[data_idx] = tmp_data[curr_idx]; // pc
-		cover_data[data_idx + 1] = tmp_data[curr_idx - 1]; // store_addr
-		cover_data[data_idx + 2] = tmp_data[curr_idx - 2]; // stored_value
-		data_idx += KCOV_ENTRY_WORD_SIZE_FUN_POINTER;
-	}
-
 	// We need to cast back to char* in order to be able to store in cov->pc_data or store_func_data.
 	// Fear not as write_signal, etc. will know what format to expect in the byte array.
 	cov->pc_size = pc_count;
-	cov->pc_data = (char*)cover_data;
+	cov->pc_data = (char*)tmp_data;
 
+	// For cov->store_func_size we'll just point to the array we filled from cover_data.
+	// write_function_pointer_stores will have the responsibility of knowing that this
+	// refers to a back-to-front array.
 	cov->store_func_size = store_func_count;
-	cov->store_func_data = (char*)(cover_data + store_func_start);
+	cov->store_func_data = (char*)&(tmp_data[tmp_data_end_index]);
 }
 
 void write_output(int index, cover_t* cov, rpc::CallFlag flags, uint32 error, bool all_signal)
