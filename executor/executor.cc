@@ -1325,7 +1325,7 @@ uint32 write_function_pointer_stores(flatbuffers::FlatBufferBuilder& fbb, cover_
 		// This implementation creates a rpc::StoreFunPointerRaw for each entry
 		// without assuming the size of each word will necessatily be uint64
 		out_vector[i] = rpc::StoreFunPointerRaw(
-		    curr_entry[0], // pc
+		    curr_entry[0] + cov->pc_offset, // pc
 		    curr_entry[-1], // store addr
 		    curr_entry[-2] // stored value
 		);
@@ -1495,7 +1495,7 @@ void parse_kcov_buffer(cover_t* cov)
 
 		if (entry_type == KCOV_ENTRY_TYPE_HEADER_PC) {
 			if (i + KCOV_ENTRY_WORD_SIZE_PC > data_size_words) {
-				failmsg("too much cover", "cov=%u", cov->size);
+				failmsg("too much cover", "cov=%llu", cov->size);
 			}
 			tmp_data[pc_count] = cover_data[i + 1];
 			pc_count++;
@@ -1504,7 +1504,7 @@ void parse_kcov_buffer(cover_t* cov)
 
 		} else if (entry_type == KCOV_ENTRY_TYPE_HEADER_FUN_POINTER) {
 			if (i + KCOV_ENTRY_WORD_SIZE_FUN_POINTER > data_size_words) {
-				failmsg("too much cover", "cov=%u", cov->size);
+				failmsg("too much cover", "cov=%llu", cov->size);
 			}
 
 			uint32 curr_idx = tmp_data_end_index - (store_func_count * KCOV_ENTRY_WORD_SIZE_FUN_POINTER);
@@ -1549,16 +1549,17 @@ void write_output(int index, cover_t* cov, rpc::CallFlag flags, uint32 error, bo
 	if (flag_comparisons) {
 		comps_off = write_comparisons(fbb, cov);
 	} else {
-		// write_comparisons still assumes the original kcov formatting,
-		// which is luckily maintained by the patch when kcov_mode = comparisons.
-		// It should be OK to attempt to parse cov->data only when in kcov_mode=pc.
-		debug("parse_kcov_buffer on call %d start", index);
-		if (is_kernel_64_bit)
-			parse_kcov_buffer<uint64>(cov);
-		else
-			parse_kcov_buffer<uint32>(cov);
-		debug("parse_kcov_buffer on call %d ended", index);
-
+		if (flag_collect_signal || flag_collect_cover){
+			// write_comparisons still assumes the original kcov formatting,
+			// which is luckily maintained by the patch when kcov_mode = comparisons.
+			// It should be OK to attempt to parse cov->data only when in kcov_mode=pc.
+			debug("parse_kcov_buffer on call %d start", index);
+			if (is_kernel_64_bit)
+				parse_kcov_buffer<uint64>(cov);
+			else
+				parse_kcov_buffer<uint32>(cov);
+			debug("parse_kcov_buffer on call %d ended", index);
+		}
 		if (flag_collect_signal) {
 			if (is_kernel_64_bit) {
 				signal_off = write_signal<uint64>(fbb, index, cov, all_signal);
