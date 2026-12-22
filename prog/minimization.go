@@ -64,26 +64,28 @@ func Minimize(p0 *Prog, callIndex0 int, mode MinimizeMode, pred0 func(*Prog, int
 	// Generally we try to avoid generating duplicates, but in some cases they are hard to avoid.
 	// For example, if we have an array with several equal elements, removing them leads to the same program.
 	dedup := make(map[string]bool)
+	// "pred" here is the judge on whether a minimization step was succesful, and relies on "pred0".
+	// In the real implementation "pred0" is the callback that actually executes the program.
+	// Since this is the last step where we know the parent, we need to set p's lineage before passing to pred0.
 	pred := func(p *Prog, callIndex int, what *stat.Val, path string) bool {
 		// Note: path is unused, but is useful for manual debugging.
 		what.Add(1)
 		p.sanitizeFix()
 		p.debugValidate()
 		id := hash.String(p.Serialize())
+		prevUUID, prevParents, prevSteps := p.UUID, p.Parents, p.LastSteps
+		p.DeriveLineage(parent, LineageMinimize)
 		if _, ok := dedup[id]; !ok {
-			prevUUID, prevParents, prevSteps := p.UUID, p.Parents, p.LastSteps
-			p.DeriveLineage(parent, LineageMinimize)
-			dedup[id] = pred0(p, callIndex)
-			if dedup[id] {
+			if dedup[id] = pred0(p, callIndex); dedup[id] {
 				accepted[id] = p.UUID
-			} else {
-				// Rejected candidates are discarded or reverted in place,
-				// restore the lineage that matches the reverted content.
-				restoreLineage(p, prevUUID, prevParents, prevSteps)
 			}
-		} else if dedup[id] {
-			// The same content was already executed and accepted, reuse its identity.
+		}
+		if dedup[id] {
 			restoreLineage(p, accepted[id], []uuid.UUID{parent}, []LineageOp{LineageMinimize})
+		} else {
+			// caller might undo the changes to p in-place if this step is a failure,
+			// so we need to make sure the changes we did to p also dissapear.
+			restoreLineage(p, prevUUID, prevParents, prevSteps)
 		}
 		return dedup[id]
 	}
