@@ -6,6 +6,7 @@ package prog
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -36,6 +37,9 @@ const (
 	// Don't serialize compressed fs images.
 	// This is used in coverage report generation to prevent the bloating of the resulting HTML file.
 	SkipImages SerializeFlag = 1
+	// Start with a comment line that holds the program's lineage as JSON:
+	// # {"uuid":"...","parents":["..."],"steps":["Splice","MutateArg"]}
+	IncludeLineage SerializeFlag = 2
 )
 
 func (p *Prog) Serialize(flags ...SerializeFlag) []byte {
@@ -45,18 +49,44 @@ func (p *Prog) Serialize(flags ...SerializeFlag) []byte {
 		buf:    new(bytes.Buffer),
 		vars:   make(map[*ResultArg]int),
 	}
+	includeLineage := false
 	for _, flag := range flags {
 		switch flag {
 		case Verbose:
 			ctx.verbose = true
 		case SkipImages:
 			ctx.skipImages = true
+		case IncludeLineage:
+			includeLineage = true
 		}
+	}
+	if includeLineage {
+		ctx.printf("# %s\n", p.lineageJSON())
 	}
 	for _, c := range p.Calls {
 		ctx.call(c)
 	}
 	return ctx.buf.Bytes()
+}
+
+func (p *Prog) lineageJSON() []byte {
+	lineage := struct {
+		UUID    uuid.UUID   `json:"uuid"`
+		Parents []uuid.UUID `json:"parents"`
+		Steps   []LineageOp `json:"steps"`
+	}{p.UUID, p.Parents, p.LastSteps}
+	// Print empty lists as [] rather than null.
+	if lineage.Parents == nil {
+		lineage.Parents = []uuid.UUID{}
+	}
+	if lineage.Steps == nil {
+		lineage.Steps = []LineageOp{}
+	}
+	data, err := json.Marshal(lineage)
+	if err != nil {
+		panic(fmt.Sprintf("failed to marshal lineage: %v", err))
+	}
+	return data
 }
 
 func (p *Prog) SerializeVerbose() []byte {

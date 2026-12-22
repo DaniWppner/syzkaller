@@ -51,6 +51,34 @@ const (
 	LineageCollideRerun
 )
 
+var lineageOpNames = [...]string{
+	LineageInvalid:           "Invalid",
+	LineageSquash:            "Squash",
+	LineageSplice:            "Splice",
+	LineageInsertCall:        "InsertCall",
+	LineageMutateArg:         "MutateArg",
+	LineageRemoveCall:        "RemoveCall",
+	LineageHint:              "Hint",
+	LineageFaultInjection:    "FaultInjection",
+	LineageMinimize:          "Minimize",
+	LineageCollideDoubleExec: "CollideDoubleExec",
+	LineageCollideDupCall:    "CollideDupCall",
+	LineageCollideAsync:      "CollideAsync",
+	LineageCollideRerun:      "CollideRerun",
+}
+
+func (op LineageOp) String() string {
+	if op >= 0 && int(op) < len(lineageOpNames) {
+		return lineageOpNames[op]
+	}
+	return fmt.Sprintf("LineageOp(%d)", int(op))
+}
+
+// MarshalText makes encoding/json write steps by name rather than by number.
+func (op LineageOp) MarshalText() ([]byte, error) {
+	return []byte(op.String()), nil
+}
+
 // DeriveLineage starts a new batch: p gets a fresh identity derived from parent.
 func (p *Prog) DeriveLineage(parent uuid.UUID, steps ...LineageOp) {
 	if parent == uuid.Nil {

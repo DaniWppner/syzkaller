@@ -5,6 +5,7 @@ package prog
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -603,4 +604,49 @@ func TestDonorLineage(t *testing.T) {
 	}
 	p := &Prog{Parents: []uuid.UUID{parent}}
 	assert.Panics(t, func() { p.addLineageDonor(uuid.Nil) })
+}
+
+func TestLineageOpString(t *testing.T) {
+	seen := make(map[string]bool)
+	for op := LineageInvalid; op <= LineageCollideRerun; op++ {
+		name := op.String()
+		assert.NotEmpty(t, name, "op %d", int(op))
+		assert.False(t, seen[name], "duplicate name %q", name)
+		seen[name] = true
+	}
+	assert.Equal(t, "MutateArg", LineageMutateArg.String())
+	assert.Equal(t, "LineageOp(-1)", LineageOp(-1).String())
+	assert.Equal(t, fmt.Sprintf("LineageOp(%d)", LineageCollideRerun+1), (LineageCollideRerun + 1).String())
+}
+
+func TestSerializeLineage(t *testing.T) {
+	target, _, _ := initTest(t)
+	p, err := target.Deserialize([]byte("getpid()\n"), Strict)
+	require.NoError(t, err)
+	root, donor := p.UUID, uuid.New()
+	p.DeriveLineage(root, LineageSplice, LineageMutateArg)
+	p.addLineageDonor(donor)
+
+	data := p.Serialize(IncludeLineage, IncludeLineage)
+	header, calls, ok := strings.Cut(string(data), "\n")
+	require.True(t, ok)
+	assert.Equal(t, string(p.Serialize()), calls, "the header is printed once, before the calls")
+	require.True(t, strings.HasPrefix(header, "# "), header)
+	var lineage struct {
+		UUID    uuid.UUID   `json:"uuid"`
+		Parents []uuid.UUID `json:"parents"`
+		Steps   []string    `json:"steps"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(header, "# ")), &lineage))
+	assert.Equal(t, p.UUID, lineage.UUID)
+	assert.Equal(t, []uuid.UUID{root, donor}, lineage.Parents)
+	assert.Equal(t, []string{"Splice", "MutateArg"}, lineage.Steps)
+
+	// The header is a comment, so the output can be parsed back.
+	p1, err := target.Deserialize(data, Strict)
+	require.NoError(t, err)
+	assert.Equal(t, calls, string(p1.Serialize()))
+
+	// A root program prints empty lists rather than null.
+	assert.Contains(t, string(p1.Serialize(IncludeLineage)), `"parents":[],"steps":[]`)
 }
