@@ -73,8 +73,6 @@ func (p *Prog) MutateWithOpts(rs rand.Source, ncalls int, ct *ChoiceTable, noMut
 	}
 	p.DeriveLineage(p.UUID)
 	for stop, ok := false, false; !stop; stop = ok && len(p.Calls) != 0 && r.oneOf(opts.ExpectedIterations) {
-		// Drop donors picked by an operator that was not applied.
-		r.resourceDonors = r.resourceDonors[:0]
 		val := r.Intn(totalWeight)
 		val -= opts.SquashWeight
 		if val < 0 {
@@ -221,6 +219,7 @@ func (ctx *mutator) insertCall() bool {
 		c = p.Calls[idx]
 	}
 	s := analyze(ctx.ct, ctx.corpus, p, c)
+	r.resourceDonors = r.resourceDonors[:0]
 	calls := r.generateCall(s, p, idx)
 	p.insertBefore(c, calls)
 	p.LastSteps = append(p.LastSteps, LineageInsertCall)
@@ -276,10 +275,11 @@ func (ctx *mutator) mutateArg() bool {
 		}
 		s := analyze(ctx.ct, ctx.corpus, p, c)
 		arg, argCtx := ma.chooseArg(r.Rand)
-		mark := len(r.resourceDonors)
+		r.resourceDonors = r.resourceDonors[:0]
 		calls, ok1 := p.Target.mutateArg(r, s, arg, argCtx, &updateSizes)
 		if !ok1 {
-			r.resourceDonors = r.resourceDonors[:mark]
+			// The argument was not mutated, drop the donors it may have picked.
+			r.resourceDonors = r.resourceDonors[:0]
 			ok = false
 			continue
 		}

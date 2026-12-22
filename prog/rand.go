@@ -44,7 +44,9 @@ type randGen struct {
 	genKFuzzTest          bool
 	recDepth              map[Type]int
 	genDefaultResource    bool
-	// Corpus programs that resourceCentric took resources from; consumed by the mutator.
+	// Corpus programs that resourceCentric took resources from.
+	// The mutations that can reach resourceCentric make sure it's empty before any such calls,
+	// and empty it afterwards.
 	resourceDonors []uuid.UUID
 }
 
