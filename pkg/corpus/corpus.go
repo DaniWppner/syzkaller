@@ -111,13 +111,15 @@ type ItemUpdate struct {
 // too hard to synchonize accesses to them across the whole project.
 // When Corpus updates one of its items, it saves a copy of it.
 type Item struct {
-	Sig     string
-	Call    int
-	Prog    *prog.Prog
-	HasAny  bool // whether the prog contains squashed arguments
-	Signal  signal.Signal
-	Cover   []uint64
-	Updates []ItemUpdate
+	Sig              string
+	Call             int
+	Prog             *prog.Prog
+	HasAny           bool // whether the prog contains squashed arguments
+	Signal           signal.Signal
+	Timestamp        time.Time
+	Cover            []uint64
+	FuncPointerCover cover.FuncPointerCover
+	Updates          []ItemUpdate
 
 	areas map[*focusAreaState]struct{}
 }

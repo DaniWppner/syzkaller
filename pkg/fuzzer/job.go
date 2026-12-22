@@ -19,6 +19,7 @@ import (
 	"github.com/google/syzkaller/pkg/fuzzer/queue"
 	"github.com/google/syzkaller/pkg/signal"
 	"github.com/google/syzkaller/prog"
+	"github.com/google/uuid"
 )
 
 type JobType string
@@ -43,7 +44,7 @@ type JobInfo struct {
 	Calls  []string
 	Type   JobType
 	Execs  atomic.Int32
-	ProgId string
+	ProgId uuid.UUID
 	// debug counter of the amount of times a testcase execution was triggered
 	// due to functionPointerCoverage and in general.
 	// This is slightly duplicate with job.info.Execs
@@ -196,7 +197,7 @@ func (job *triageJob) execute(req *queue.Request, flags ProgFlags) *queue.Result
 func (job *triageJob) run(fuzzer *Fuzzer) {
 	fuzzer.statNewInputs.Add(1)
 	job.fuzzer = fuzzer
-	job.info.Logf("\n%s", job.p.Serialize())
+	job.info.Logf("\n%s", job.p.Serialize(prog.SkipImages, prog.IncludeLineage))
 	for call, info := range job.calls {
 		job.info.Logf("call #%d [%s]: |new signal|=%d%s",
 			call, job.p.CallName(call), info.newSignal.Len(), info.newSignal.SignalPreview())
@@ -266,7 +267,7 @@ func (job *triageJob) handleCall(call int, info *triageCall) {
 		signalInfo.stableFuncPointerCover = nil
 		signalInfo.newStableFuncPointerCover = nil
 		job.info.Logf("call #%d [%s]: minimization yielded prog for signal different from stored function pointers. New prog (call #%d):\n%s",
-			call, p.CallName(call), callSignal, pSignal.Serialize())
+			call, p.CallName(call), callSignal, pSignal.Serialize(prog.IncludeLineage, prog.SkipImages))
 		job.doHandleCall(pSignal, callSignal, signalInfo, false)
 	}
 
@@ -278,7 +279,7 @@ func (job *triageJob) handleCall(call int, info *triageCall) {
 		fPCovInfo.stableSignal = nil
 		fPCovInfo.newStableSignal = nil
 		job.info.Logf("call #%d [%s]: minimization yielded prog for stored function pointers different from signal. New prog (call #%d):\n%s",
-			call, p.CallName(call), callFPCov, pFPCov.Serialize())
+			call, p.CallName(call), callFPCov, pFPCov.Serialize(prog.IncludeLineage, prog.SkipImages))
 		job.doHandleCall(pFPCov, callFPCov, fPCovInfo, true)
 	}
 }
@@ -346,7 +347,7 @@ func (job *triageJob) doHandleCall(p *prog.Prog, call int, info *triageCall, fPC
 			})
 		}
 	}
-	job.info.Logf("added new input for #%d [%s] to the corpus with program:\n%s", call, callName, p.Serialize())
+	job.info.Logf("added new input for #%d [%s] to the corpus with program:\n%s", call, callName, p.Serialize(prog.IncludeLineage, prog.SkipImages))
 	job.info.Logf("total cover for call #%d [%s]:\n%s", call, callName, signal.RawPreview(info.cover.Serialize()))
 	input := corpus.NewInput{
 		Prog:             p,
@@ -785,7 +786,7 @@ type smashJob struct {
 
 func (job *smashJob) run(fuzzer *Fuzzer) {
 	job.info.Logf("smashing the program %s:", job.p)
-	job.info.Logf("\n%s", job.p.Serialize())
+	job.info.Logf("\n%s", job.p.Serialize(prog.IncludeLineage, prog.SkipImages))
 
 	const iters = 25
 	rnd := fuzzer.rand()
@@ -881,7 +882,7 @@ func (job *hintsJob) run(fuzzer *Fuzzer) {
 	// First execute the original program several times to get comparisons from KCOV.
 	// Additional executions lets us filter out flaky values, which seem to constitute ~30-40%.
 	p := job.p
-	job.info.Logf("\n%s", p.Serialize())
+	job.info.Logf("\n%s", p.Serialize(prog.IncludeLineage, prog.SkipImages))
 
 	var comps prog.CompMap
 	for i := range 3 {
