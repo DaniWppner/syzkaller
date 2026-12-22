@@ -726,6 +726,12 @@ mutate6(r0, &(0x7f0000000040)='\x00', 0x1)
 		} else {
 			assert.Equal(t, []uuid.UUID{p.UUID}, p1.Parents)
 		}
+		// Donors never outlive the mutation step that picked them.
+		ctx.mutateArg()
+		assert.Empty(t, ctx.r.resourceDonors)
+		for _, parent := range p1.Parents {
+			assert.Contains(t, []uuid.UUID{p.UUID, p0.UUID}, parent)
+		}
 	}
 	assert.NotZero(t, donated, "resourceCentric was never used by insertCall")
 }
