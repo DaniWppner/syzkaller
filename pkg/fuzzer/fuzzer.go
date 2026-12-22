@@ -177,7 +177,7 @@ func (fuzzer *Fuzzer) processResult(req *queue.Request, res *queue.Result, flags
 				info: &JobInfo{
 					Name:            req.Prog.String(),
 					Type:            jobType,
-					ProgId:          req.Prog.GetUuid(),
+					ProgId:          req.Prog.UUID,
 					FromFPCovOrigin: req.FromFPCovOrigin,
 				},
 			}
@@ -254,11 +254,11 @@ func (fuzzer *Fuzzer) triageProgCall(p *prog.Prog, info *flatrpc.CallInfo, call 
 		return
 	}
 	if !newMaxSignal.Empty() {
-		fuzzer.Logf(3, "[prog-%s] found new signal in call #%d [%s] in %s", p.GetUuid(), call, p.CallName(call), p)
+		fuzzer.Logf(3, "[prog-%s] found new signal in call #%d [%s] in %s", p.UUID, call, p.CallName(call), p)
 	}
 	if !newFuncPointerCover.Empty() {
 		fuzzer.Logf(3, "[prog-%s] found new stored function pointers in call #%d [%s] in %s",
-			p.GetUuid(), call, p.CallName(call), p)
+			p.UUID, call, p.CallName(call), p)
 	}
 	if *triage == nil {
 		*triage = make(map[int]*triageCall)

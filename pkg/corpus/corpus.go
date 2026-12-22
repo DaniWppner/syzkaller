@@ -111,17 +111,13 @@ type ItemUpdate struct {
 // too hard to synchonize accesses to them across the whole project.
 // When Corpus updates one of its items, it saves a copy of it.
 type Item struct {
-	Sig  string
-	Call int
-	// The first saved program with this content.
-	// Its UUID is the identity the corpus exposes for this content.
-	Prog             *prog.Prog
-	HasAny           bool // whether the prog contains squashed arguments
-	Signal           signal.Signal
-	Timestamp        time.Time
-	Cover            []uint64
-	FuncPointerCover cover.FuncPointerCover
-	Updates          []ItemUpdate
+	Sig     string
+	Call    int
+	Prog    *prog.Prog
+	HasAny  bool // whether the prog contains squashed arguments
+	Signal  signal.Signal
+	Cover   []uint64
+	Updates []ItemUpdate
 
 	areas map[*focusAreaState]struct{}
 }
@@ -159,8 +155,6 @@ func (corpus *Corpus) Save(inp NewInput) {
 	}
 	exists := false
 	if old, ok := corpus.progsMap[sig]; ok {
-		// The corpus identifies a program by its first appearance: keep old.Prog and its lineage.
-		// inp.Prog is not modified (it may be shared, see triageJob).
 		exists = true
 		newSignal := old.Signal.Copy()
 		newSignal.Merge(inp.Signal)

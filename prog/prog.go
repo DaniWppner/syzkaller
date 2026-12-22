@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/google/syzkaller/pkg/hash"
 	"github.com/google/uuid"
 )
 
@@ -72,10 +71,6 @@ func (p *Prog) addLineageDonor(donor uuid.UUID) {
 }
 
 const ExtraCallName = ".extra"
-
-func (p *Prog) GetUuid() string {
-	return hash.String(p.Serialize())
-}
 
 func (p *Prog) CallName(call int) string {
 	if call >= len(p.Calls) || call < -1 {
